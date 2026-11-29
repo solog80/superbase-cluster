@@ -26,6 +26,7 @@ type VarnishViewerSession struct {
 type endedVarnishSession struct {
 	Stream          string
 	ClientIP        string
+	SessionID       string
 	SessionStart    time.Time
 	SessionEnd      time.Time
 	DurationSeconds int64
@@ -198,8 +199,68 @@ func (vt *VarnishWindowTracker) GetHistory(requestedMinutes int) []map[string]an
 	return result
 }
 
-// RecordHit processes a single log line (or IP + raw URI tuple).
+// extractRequestPath extracts the path portion from either a raw HTTP request
+// line ("GET http://host/tv2/live/chunk.m3u8?x=1 HTTP/1.1") or a plain URI.
+func extractRequestPath(rawURI string) string {
+	s := strings.TrimSpace(rawURI)
+	if fields := strings.Fields(s); len(fields) >= 2 && (fields[0] == "GET" || fields[0] == "HEAD" || fields[0] == "POST" || fields[0] == "OPTIONS") {
+		s = fields[1]
+	}
+	if qIdx := strings.Index(s, "?"); qIdx != -1 {
+		s = s[:qIdx]
+	}
+	return strings.ToLower(s)
+}
+
+// isLivePlaybackURI returns true only for actual HLS/DASH playlist or media
+// segment requests, excluding preview thumbnails (_preview/, .webp, .jpg, etc.).
+func isLivePlaybackURI(rawURI string) bool {
+	p := extractRequestPath(rawURI)
+	if p == "" || strings.Contains(p, "_preview") {
+		return false
+	}
+	for _, ext := range []string{".m3u8", ".m4s", ".ts", ".mp4", ".mpd", ".aac", ".fmp4", ".cmfv", ".cmfa"} {
+		if strings.HasSuffix(p, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseVarnishLogLine parses either the tab-delimited format
+// ("<ip>\t<request>\t<user-agent>") or legacy space-delimited ("<ip> <request>").
+func parseVarnishLogLine(line string) (ip, rawURI, userAgent string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", "", ""
+	}
+	if strings.Contains(line, "\t") {
+		parts := strings.SplitN(line, "\t", 3)
+		ip = strings.TrimSpace(parts[0])
+		if len(parts) >= 2 {
+			rawURI = strings.TrimSpace(parts[1])
+		}
+		if len(parts) >= 3 {
+			userAgent = strings.TrimSpace(parts[2])
+		}
+		return ip, rawURI, userAgent
+	}
+	parts := strings.SplitN(line, " ", 2)
+	if len(parts) == 2 {
+		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), ""
+	}
+	return "", "", ""
+}
+
+// RecordHit processes a single log line without User-Agent (legacy wrapper).
 func (vt *VarnishWindowTracker) RecordHit(ip, rawURI string) {
+	vt.RecordHitWithUA(ip, rawURI, "")
+}
+
+// RecordHitWithUA processes a single Varnish access log entry, distinguishing
+// concurrent devices behind shared Wi-Fi/CGNAT IPs via ?session= or a hash of
+// the User-Agent while ignoring non-playback requests like preview thumbnails.
+func (vt *VarnishWindowTracker) RecordHitWithUA(ip, rawURI, userAgent string) {
 	if ip == "" || ip == "-" {
 		return
 	}
@@ -208,6 +269,10 @@ func (vt *VarnishWindowTracker) RecordHit(ip, rawURI string) {
 		ip = ip[:idx]
 	}
 	ip = strings.TrimSpace(ip)
+
+	if !isLivePlaybackURI(rawURI) {
+		return // Ignore preview thumbnails (.webp) and non-media requests
+	}
 
 	if ip != "" && ip != "-" {
 		go globalGeoIPService.Lookup(ip)
@@ -239,6 +304,16 @@ func (vt *VarnishWindowTracker) RecordHit(ip, rawURI string) {
 		}
 	}
 	sessionID = strings.TrimSpace(sessionID)
+
+	// When no explicit ?session= param is sent, hash User-Agent so distinct
+	// devices/browsers behind shared Wi-Fi or mobile CGNAT IPs count separately.
+	if sessionID == "" {
+		ua := strings.TrimSpace(userAgent)
+		if ua != "" && ua != "-" {
+			sum := sha256.Sum256([]byte(ua))
+			sessionID = "ua_" + hex.EncodeToString(sum[:4])
+		}
+	}
 
 	key := fmt.Sprintf("%s:%s:%s", stream, ip, sessionID)
 
@@ -292,6 +367,7 @@ func (vt *VarnishWindowTracker) HarvestEndedSessions(idleThreshold time.Duration
 		ended = append(ended, endedVarnishSession{
 			Stream:          sess.Stream,
 			ClientIP:        sess.ClientIP,
+			SessionID:       sess.SessionID,
 			SessionStart:    start,
 			SessionEnd:      sess.LastSeen,
 			DurationSeconds: dur,
@@ -318,7 +394,11 @@ func (s *server) startVarnishSessionHarvester() {
 
 			rows := make([]map[string]any, 0, len(ended))
 			for _, es := range ended {
-				sum := sha256.Sum256([]byte(es.ClientIP))
+				uidSeed := es.ClientIP
+				if es.SessionID != "" {
+					uidSeed = es.ClientIP + "|" + es.SessionID
+				}
+				sum := sha256.Sum256([]byte(uidSeed))
 				uid := "tv_" + hex.EncodeToString(sum[:8])
 				station := "Salt TV One"
 				cid := "Salt TV One"
@@ -471,13 +551,9 @@ func startVarnishUDPListener(port string) {
 		}
 		lines := strings.Split(string(buf[:n]), "\n")
 		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			parts := strings.SplitN(line, " ", 2)
-			if len(parts) == 2 {
-				globalVarnishTracker.RecordHit(parts[0], parts[1])
+			ip, rawURI, ua := parseVarnishLogLine(line)
+			if ip != "" && rawURI != "" {
+				globalVarnishTracker.RecordHitWithUA(ip, rawURI, ua)
 			}
 		}
 	}
@@ -497,13 +573,9 @@ func (s *server) handleIngestVarnishLog(w http.ResponseWriter, r *http.Request) 
 	lines := strings.Split(string(body), "\n")
 	count := 0
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, " ", 2)
-		if len(parts) == 2 {
-			globalVarnishTracker.RecordHit(parts[0], parts[1])
+		ip, rawURI, ua := parseVarnishLogLine(line)
+		if ip != "" && rawURI != "" {
+			globalVarnishTracker.RecordHitWithUA(ip, rawURI, ua)
 			count++
 		}
 	}

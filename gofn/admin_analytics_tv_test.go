@@ -173,3 +173,38 @@ func TestVarnishSessionHarvester(t *testing.T) {
 		t.Fatalf("expected 0 sessions on second harvest, got %d", len(second))
 	}
 }
+
+func TestVarnishRecordHitWithUAAndPreviewFilter(t *testing.T) {
+	vt := &VarnishWindowTracker{
+		sessions: make(map[string]*VarnishViewerSession),
+	}
+
+	// Preview thumbnails must NOT count as live viewers
+	ip, uri, ua := parseVarnishLogLine("41.210.157.218\tGET http://stream.salttelevision.com/tv1/stream_preview/thumb.webp?t=123 HTTP/1.1\tMozilla/5.0 Firefox/161.0")
+	vt.RecordHitWithUA(ip, uri, ua)
+	ip, uri, ua = parseVarnishLogLine("41.210.157.218\tGET http://stream.salttelevision.com/tv2/live_preview/thumb.webp?t=123 HTTP/1.1\tMozilla/5.0 Firefox/161.0")
+	vt.RecordHitWithUA(ip, uri, ua)
+
+	s1, s2 := vt.CurrentCounts()
+	if s1 != 0 || s2 != 0 {
+		t.Fatalf("expected preview thumbnails to be ignored (0,0), got (%d,%d)", s1, s2)
+	}
+
+	// Same Wi-Fi IP watching Salt TV Two on Firefox (video + audio + .m4s) and iPhone (video + audio)
+	lines := []string{
+		"41.210.157.218\tGET http://stream.salttelevision.com/tv2/live/chunklist_3_video_llhls.m3u8?_HLS_msn=1 HTTP/1.1\tMozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0",
+		"41.210.157.218\tGET http://stream.salttelevision.com/tv2/live/chunklist_1_audio_llhls.m3u8?_HLS_msn=1 HTTP/1.1\tMozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0",
+		"41.210.157.218\tGET http://stream.salttelevision.com/tv2/live/seg_3_1_video_llhls.m4s HTTP/1.1\tMozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0",
+		"41.210.157.218\tGET http://stream.salttelevision.com/tv2/live/chunklist_4_video_llhls.m3u8?_HLS_msn=2 HTTP/1.1\tAppleCoreMedia/1.0.0.24B156 (iPhone; U; CPU OS 27_2_1 like Mac OS X; en_us)",
+		"41.210.157.218\tGET http://stream.salttelevision.com/tv2/live/part_1_2_0_audio_llhls.m4s HTTP/1.1\tAppleCoreMedia/1.0.0.24B156 (iPhone; U; CPU OS 27_2_1 like Mac OS X; en_us)",
+	}
+	for _, l := range lines {
+		pIP, pURI, pUA := parseVarnishLogLine(l)
+		vt.RecordHitWithUA(pIP, pURI, pUA)
+	}
+
+	s1, s2 = vt.CurrentCounts()
+	if s1 != 0 || s2 != 2 {
+		t.Fatalf("expected (0, 2) viewers for Mac Firefox + iPhone on same IP, got (%d, %d)", s1, s2)
+	}
+}
