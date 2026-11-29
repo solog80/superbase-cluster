@@ -207,4 +207,22 @@ func TestVarnishRecordHitWithUAAndPreviewFilter(t *testing.T) {
 	if s1 != 0 || s2 != 2 {
 		t.Fatalf("expected (0, 2) viewers for Mac Firefox + iPhone on same IP, got (%d, %d)", s1, s2)
 	}
+
+	// Verify platform & client breakdown on GetStats
+	st := vt.GetStats(30 * time.Second)
+	if st.Platforms.App != 1 || st.Platforms.Browser != 1 || st.Platforms.Other != 0 {
+		t.Fatalf("expected App=1 Browser=1 Other=0, got %+v", st.Platforms)
+	}
+	if len(st.Clients) != 2 {
+		t.Fatalf("expected 2 client breakdown rows, got %+v", st.Clients)
+	}
+	if st.StreamPlatforms["tv2/live"].App != 1 || st.StreamPlatforms["tv2/live"].Browser != 1 {
+		t.Fatalf("expected tv2/live App=1 Browser=1, got %+v", st.StreamPlatforms["tv2/live"])
+	}
+
+	// Chopped / invalid IPs must be rejected
+	vt.RecordHitWithUA("157.218", "GET /tv2/live/chunk.m3u8 HTTP/1.1", "Mozilla/5.0 Firefox/161.0")
+	if _, s2After := vt.CurrentCounts(); s2After != 2 {
+		t.Fatalf("expected malformed IP to be ignored, got s2=%d", s2After)
+	}
 }

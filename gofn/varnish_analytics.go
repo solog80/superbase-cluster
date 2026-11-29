@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +18,9 @@ import (
 type VarnishViewerSession struct {
 	Stream       string // "stream" or "stream2"
 	ClientIP     string // e.g. "154.72.217.98"
-	SessionID    string // e.g. "75_" or "105_oIXQSGmJ"
+	SessionID    string // e.g. "75_" or "ua_1a2b3c4d"
+	Category     string // "app", "browser", or "other"
+	Client       string // e.g. "Android App", "iOS (iPhone)", "Chrome", "Firefox"
 	SessionStart time.Time
 	LastSeen     time.Time
 	SessionSaved bool
@@ -257,6 +260,46 @@ func (vt *VarnishWindowTracker) RecordHit(ip, rawURI string) {
 	vt.RecordHitWithUA(ip, rawURI, "")
 }
 
+// classifyVarnishUserAgent classifies a live viewer User-Agent into a high-level
+// category ("app" | "browser" | "other") and a human-readable client label.
+func classifyVarnishUserAgent(ua string) (category, client string) {
+	u := strings.ToLower(strings.TrimSpace(ua))
+	if u == "" || u == "-" {
+		return "other", "Unknown"
+	}
+	switch {
+	case strings.Contains(u, "saltmedia") || strings.Contains(u, "exoplayer") || strings.Contains(u, "dalvik"):
+		return "app", "Android App"
+	case strings.Contains(u, "applecoremedia"):
+		if strings.Contains(u, "apple tv") {
+			return "app", "Apple TV"
+		}
+		if strings.Contains(u, "ipad") {
+			return "app", "iPadOS"
+		}
+		if strings.Contains(u, "macintosh") {
+			return "browser", "macOS Safari"
+		}
+		return "app", "iOS (iPhone)"
+	case strings.Contains(u, "edg/") || strings.Contains(u, "edga/") || strings.Contains(u, "edgios/"):
+		return "browser", "Microsoft Edge"
+	case strings.Contains(u, "firefox") || strings.Contains(u, "fxios"):
+		return "browser", "Firefox"
+	case strings.Contains(u, "opr/") || strings.Contains(u, "opera"):
+		return "browser", "Opera"
+	case strings.Contains(u, "chrome") || strings.Contains(u, "crios"):
+		return "browser", "Chrome"
+	case strings.Contains(u, "safari"):
+		return "browser", "Safari"
+	case strings.Contains(u, "vlc") || strings.Contains(u, "lavf") || strings.Contains(u, "ffmpeg") || strings.Contains(u, "mpv"):
+		return "other", "External Player"
+	case strings.Contains(u, "mozilla/5.0 (windows") || strings.Contains(u, "mozilla/5.0 (macintosh") || strings.Contains(u, "mozilla/5.0 (x11"):
+		return "browser", "Web Browser"
+	default:
+		return "other", "Other"
+	}
+}
+
 // RecordHitWithUA processes a single Varnish access log entry, distinguishing
 // concurrent devices behind shared Wi-Fi/CGNAT IPs via ?session= or a hash of
 // the User-Agent while ignoring non-playback requests like preview thumbnails.
@@ -269,6 +312,9 @@ func (vt *VarnishWindowTracker) RecordHitWithUA(ip, rawURI, userAgent string) {
 		ip = ip[:idx]
 	}
 	ip = strings.TrimSpace(ip)
+	if net.ParseIP(ip) == nil {
+		return // Reject malformed or mid-line chopped IP fragments
+	}
 
 	if !isLivePlaybackURI(rawURI) {
 		return // Ignore preview thumbnails (.webp) and non-media requests
@@ -315,6 +361,8 @@ func (vt *VarnishWindowTracker) RecordHitWithUA(ip, rawURI, userAgent string) {
 		}
 	}
 
+	category, clientLabel := classifyVarnishUserAgent(userAgent)
+
 	key := fmt.Sprintf("%s:%s:%s", stream, ip, sessionID)
 
 	now := time.Now()
@@ -325,12 +373,18 @@ func (vt *VarnishWindowTracker) RecordHitWithUA(ip, rawURI, userAgent string) {
 			sess.SessionStart = now
 			sess.SessionSaved = false
 		}
+		if sess.Category == "" || sess.Category == "other" {
+			sess.Category = category
+			sess.Client = clientLabel
+		}
 		sess.LastSeen = now
 	} else {
 		vt.sessions[key] = &VarnishViewerSession{
 			Stream:       stream,
 			ClientIP:     ip,
 			SessionID:    sessionID,
+			Category:     category,
+			Client:       clientLabel,
 			SessionStart: now,
 			LastSeen:     now,
 		}
@@ -492,10 +546,27 @@ func (vt *VarnishWindowTracker) GetActiveViewerIPs(windowDuration time.Duration)
 	return ips
 }
 
+type PlatformSummary struct {
+	App     int `json:"app"`
+	Browser int `json:"browser"`
+	Other   int `json:"other"`
+}
+
+type ClientBreakdownItem struct {
+	Client   string `json:"client"`
+	Category string `json:"category"` // "app" | "browser" | "other"
+	Viewers  int    `json:"viewers"`
+	TV1      int    `json:"tv1"`
+	TV2      int    `json:"tv2"`
+}
+
 type LiveStatsSummary struct {
-	TotalViewers  int            `json:"viewers"`
-	StreamCounts  map[string]int `json:"streams"`
-	WindowSeconds int            `json:"window_seconds"`
+	TotalViewers    int                        `json:"viewers"`
+	StreamCounts    map[string]int             `json:"streams"`
+	Platforms       PlatformSummary            `json:"platforms"`
+	StreamPlatforms map[string]PlatformSummary `json:"stream_platforms"`
+	Clients         []ClientBreakdownItem      `json:"clients"`
+	WindowSeconds   int                        `json:"window_seconds"`
 }
 
 func (vt *VarnishWindowTracker) GetStats(windowDuration time.Duration) LiveStatsSummary {
@@ -509,24 +580,88 @@ func (vt *VarnishWindowTracker) GetStats(windowDuration time.Duration) LiveStats
 		"tv1/stream/abr.m3u8": 0,
 		"tv2/live/abr.m3u8":   0,
 	}
+	var platforms PlatformSummary
+	tv1Plat := PlatformSummary{}
+	tv2Plat := PlatformSummary{}
+	clientMap := map[string]*ClientBreakdownItem{}
 	total := 0
 
 	for _, sess := range vt.sessions {
 		if sess.LastSeen.After(cutoff) {
 			total++
+			cat := sess.Category
+			if cat == "" {
+				cat = "other"
+			}
+			cl := sess.Client
+			if cl == "" {
+				cl = "Unknown"
+			}
+
+			switch cat {
+			case "app":
+				platforms.App++
+			case "browser":
+				platforms.Browser++
+			default:
+				platforms.Other++
+			}
+
+			item, ok := clientMap[cl]
+			if !ok {
+				item = &ClientBreakdownItem{Client: cl, Category: cat}
+				clientMap[cl] = item
+			}
+			item.Viewers++
+
 			if sess.Stream == "stream" {
 				streamCounts["tv1/stream"]++
 				streamCounts["tv1/stream/abr.m3u8"]++
+				item.TV1++
+				switch cat {
+				case "app":
+					tv1Plat.App++
+				case "browser":
+					tv1Plat.Browser++
+				default:
+					tv1Plat.Other++
+				}
 			} else if sess.Stream == "stream2" {
 				streamCounts["tv2/live"]++
 				streamCounts["tv2/live/abr.m3u8"]++
+				item.TV2++
+				switch cat {
+				case "app":
+					tv2Plat.App++
+				case "browser":
+					tv2Plat.Browser++
+				default:
+					tv2Plat.Other++
+				}
 			}
 		}
 	}
 
+	clients := make([]ClientBreakdownItem, 0, len(clientMap))
+	for _, item := range clientMap {
+		clients = append(clients, *item)
+	}
+	sort.Slice(clients, func(i, j int) bool {
+		if clients[i].Viewers != clients[j].Viewers {
+			return clients[i].Viewers > clients[j].Viewers
+		}
+		return clients[i].Client < clients[j].Client
+	})
+
 	return LiveStatsSummary{
-		TotalViewers:  total,
-		StreamCounts:  streamCounts,
+		TotalViewers: total,
+		StreamCounts: streamCounts,
+		Platforms:    platforms,
+		StreamPlatforms: map[string]PlatformSummary{
+			"tv1/stream": tv1Plat,
+			"tv2/live":   tv2Plat,
+		},
+		Clients:       clients,
 		WindowSeconds: int(windowDuration.Seconds()),
 	}
 }
@@ -542,6 +677,7 @@ func startVarnishUDPListener(port string) {
 	log.Printf("[VarnishUDP] Listening for Varnish logs on UDP port :%s", port)
 
 	buf := make([]byte, 65535)
+	dropNextFirst := false
 	for {
 		n, _, err := pc.ReadFrom(buf)
 		if err != nil {
@@ -549,7 +685,19 @@ func startVarnishUDPListener(port string) {
 			time.Sleep(1 * time.Second)
 			continue
 		}
-		lines := strings.Split(string(buf[:n]), "\n")
+		chunk := string(buf[:n])
+		lines := strings.Split(chunk, "\n")
+		// nc -u chunks stdin on buffer boundaries, splitting lines mid-IP or mid-UA.
+		// Drop both halves of any split line across multi-line datagrams so truncated
+		// IPs/User-Agents never spawn phantom viewer keys.
+		if dropNextFirst && len(lines) > 1 {
+			lines = lines[1:]
+		}
+		incompleteTail := len(lines) > 1 && !strings.HasSuffix(chunk, "\n")
+		if incompleteTail {
+			lines = lines[:len(lines)-1]
+		}
+		dropNextFirst = incompleteTail
 		for _, line := range lines {
 			ip, rawURI, ua := parseVarnishLogLine(line)
 			if ip != "" && rawURI != "" {
