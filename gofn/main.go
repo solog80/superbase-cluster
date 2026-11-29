@@ -150,6 +150,7 @@ func main() {
 	s.startPaymentMaintenance()
 
 	go globalVarnishTracker.StartCleanupLoop(15*time.Second, 120*time.Minute)
+	s.startVarnishSessionHarvester()
 	go startVarnishUDPListener(getenv("VARNISH_LOG_PORT", "8092"))
 
 	port := getenv("PORT", "8080")

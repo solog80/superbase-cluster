@@ -3,30 +3,62 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+type durationBucket struct {
+	Category string `json:"category"`
+	Range    string `json:"range"`
+	Count    int64  `json:"count"`
+}
+
 // varnishTvSummary holds Live TV analytics derived directly from Varnish
 // minute-by-minute stream snapshots (capturing Web + Mobile + Smart TV) mapped
-// to the TV EPG schedule, plus exact VOD totals for the same date window.
+// to the TV EPG schedule, plus exact VOD totals and clean watch/listen session
+// duration distributions for the same date window.
 type varnishTvSummary struct {
-	HasData           bool
-	Shows             []map[string]any
-	StationStats      map[string]*tvStationAgg
-	TotalViews        int64
-	TotalWatchSeconds int64
-	EstimatedUsers    int64
-	HourlyViews       [24]int64
-	VodViews          int64
-	VodUsers          int64
-	VodWatchSeconds   int64
+	HasData                 bool
+	Shows                   []map[string]any
+	StationStats            map[string]*tvStationAgg
+	TotalViews              int64
+	TotalWatchSeconds       int64
+	EstimatedUsers          int64
+	HourlyViews             [24]int64
+	VodViews                int64
+	VodUsers                int64
+	VodWatchSeconds         int64
+	WatchSessions           int64
+	AverageWatchSeconds     int64
+	WatchDistribution       []durationBucket
+	TotalListenSeconds      int64
+	ListenSessions          int64
+	ListenUsers             int64
+	AverageListenSeconds    int64
+	ListenDistribution      []durationBucket
+	CompletionRates         []map[string]any
 }
+
+type varnishTvCacheEntry struct {
+	summary   *varnishTvSummary
+	expiresAt time.Time
+}
+
+var (
+	varnishTvCacheMu sync.Mutex
+	varnishTvCache   = map[string]varnishTvCacheEntry{}
+
+	tvEpgCacheMu      sync.Mutex
+	tvEpgCacheData    map[string][]tvEpgItem
+	tvEpgCacheExpires time.Time
+)
 
 type tvStationAgg struct {
 	Name         string
@@ -283,16 +315,19 @@ func aggregateVarnishTvRows(rows []varnishSnapshotRow, epgByStation map[string][
 		}
 	}
 
-	// Build show rows & station view sums
+	// Build show rows, station view sums, and real audience retention rates
 	showList := make([]map[string]any, 0, len(shows))
+	retentionList := make([]map[string]any, 0, len(shows))
 	for _, sa := range shows {
 		var views int64
 		for _, dp := range sa.dailyPeaks {
 			views += dp
 		}
 		avgViewers := int64(0)
+		avgFloat := 0.0
 		if sa.minutesCount > 0 {
-			avgViewers = int64(math.Round(float64(sa.viewerSum) / float64(sa.minutesCount)))
+			avgFloat = float64(sa.viewerSum) / float64(sa.minutesCount)
+			avgViewers = int64(math.Round(avgFloat))
 		}
 		if st, ok := out.StationStats[sa.station]; ok {
 			st.Views += views
@@ -314,6 +349,27 @@ func aggregateVarnishTvRows(rows []varnishSnapshotRow, epgByStation map[string][
 			"days":           sa.days,
 			"source":         "varnish",
 		})
+
+		// Real Live TV audience retention = avg concurrent viewers / peak viewers
+		// (only include shows with >= 5 minutes of air time so spikes don't skew to 100%)
+		if sa.minutesCount >= 5 && sa.peakViewers > 0 && sa.contentName != "Live Broadcast" {
+			retention := int(math.Round((avgFloat / float64(sa.peakViewers)) * 100))
+			if retention > 100 {
+				retention = 100
+			}
+			if retention < 1 {
+				retention = 1
+			}
+			retentionList = append(retentionList, map[string]any{
+				"contentId":      sa.contentID,
+				"contentName":    sa.contentName,
+				"completionRate": retention,
+				"sessionCount":   views,
+				"station":        sa.station,
+				"thumbnailUrl":   sa.thumbnailURL,
+				"metricType":     "retention",
+			})
+		}
 	}
 	sort.SliceStable(showList, func(i, j int) bool {
 		vi, vj := num(showList[i]["views"]), num(showList[j]["views"])
@@ -322,8 +378,56 @@ func aggregateVarnishTvRows(rows []varnishSnapshotRow, epgByStation map[string][
 		}
 		return num(showList[i]["totalWatchTime"]) > num(showList[j]["totalWatchTime"])
 	})
+	sort.SliceStable(retentionList, func(i, j int) bool {
+		ri, rj := num(retentionList[i]["completionRate"]), num(retentionList[j]["completionRate"])
+		if ri != rj {
+			return ri > rj
+		}
+		return num(retentionList[i]["sessionCount"]) > num(retentionList[j]["sessionCount"])
+	})
+	if len(retentionList) > 10 {
+		retentionList = retentionList[:10]
+	}
 	out.Shows = showList
+	out.CompletionRates = retentionList
 	return out
+}
+
+// getTvEpgCached returns Salt TV One & Salt TV Two EPG schedules cached for 10 minutes.
+func (s *server) getTvEpgCached(ctx context.Context) map[string][]tvEpgItem {
+	tvEpgCacheMu.Lock()
+	if tvEpgCacheData != nil && time.Now().Before(tvEpgCacheExpires) {
+		data := tvEpgCacheData
+		tvEpgCacheMu.Unlock()
+		return data
+	}
+	tvEpgCacheMu.Unlock()
+
+	data := s.fetchTvEpgPrograms(ctx)
+	if len(data) > 0 {
+		tvEpgCacheMu.Lock()
+		tvEpgCacheData = data
+		tvEpgCacheExpires = time.Now().Add(10 * time.Minute)
+		tvEpgCacheMu.Unlock()
+	}
+	return data
+}
+
+func buildOrderedBuckets(category string, lt1, m1_5, m5_15, m15_30, m30_60, h1_2, h2p int64) []durationBucket {
+	raw := []durationBucket{
+		{Category: category, Range: "< 1 min", Count: lt1},
+		{Category: category, Range: "1–5 min", Count: m1_5},
+		{Category: category, Range: "5–15 min", Count: m5_15},
+		{Category: category, Range: "15–30 min", Count: m15_30},
+		{Category: category, Range: "30–60 min", Count: m30_60},
+		{Category: category, Range: "1–2 hours", Count: h1_2},
+		{Category: category, Range: "2+ hours", Count: h2p},
+	}
+	total := lt1 + m1_5 + m5_15 + m15_30 + m30_60 + h1_2 + h2p
+	if total == 0 {
+		return nil
+	}
+	return raw
 }
 
 // fetchTvEpgPrograms loads Salt TV One & Salt TV Two schedules from Supabase PostgREST.
@@ -348,9 +452,18 @@ func (s *server) fetchTvEpgPrograms(ctx context.Context) map[string][]tvEpgItem 
 	return byStation
 }
 
-// fetchVarnishTvAnalytics queries TimescaleDB varnish_stream_snapshots + VOD
-// totals for the requested window and maps TV snapshots onto the TV EPG.
+// fetchVarnishTvAnalytics queries TimescaleDB varnish_stream_snapshots, VOD
+// totals, clean watch session duration buckets, and date-range radio listening
+// time/duration buckets. Cached for 60s per window so dashboard polls are fast.
 func (s *server) fetchVarnishTvAnalytics(ctx context.Context, days int, startDate, endDate string) *varnishTvSummary {
+	cacheKey := fmt.Sprintf("%d|%s|%s", days, startDate, endDate)
+	varnishTvCacheMu.Lock()
+	if entry, ok := varnishTvCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+		varnishTvCacheMu.Unlock()
+		return entry.summary
+	}
+	varnishTvCacheMu.Unlock()
+
 	db, err := s.tsdbDB(ctx)
 	if err != nil {
 		log.Printf("admin analytics: varnish tsdb unavailable: %v", err)
@@ -358,8 +471,8 @@ func (s *server) fetchVarnishTvAnalytics(ctx context.Context, days int, startDat
 	}
 	startTS, endTS := resolveAnalyticsWindow(days, startDate, endDate)
 
-	// Fetch EPG programs & Varnish snapshots
-	epgByStation := s.fetchTvEpgPrograms(ctx)
+	// Fetch EPG programs (cached 10m) & Varnish snapshots
+	epgByStation := s.getTvEpgCached(ctx)
 
 	qRows, err := db.QueryContext(ctx, `
 		SELECT timestamp,
@@ -385,180 +498,339 @@ func (s *server) fetchVarnishTvAnalytics(ctx context.Context, days int, startDat
 
 	summary := aggregateVarnishTvRows(snapRows, epgByStation)
 
-	// Fetch exact VOD (ondemand) totals for the same window so we can keep VOD
-	// cleanly separated from Varnish TV totals.
-	_ = db.QueryRowContext(ctx, `
-		SELECT coalesce(sum(total_views), 0)::bigint,
-		       coalesce(sum(unique_users), 0)::bigint
-		FROM public.content_views_daily
-		WHERE content_type = 'ondemand' AND bucket >= $1 AND bucket < $2
-	`, startTS, endTS).Scan(&summary.VodViews, &summary.VodUsers)
+	// Run VOD totals, watch session distribution, radio total listening time,
+	// and radio listener session distribution in parallel.
+	var wg sync.WaitGroup
+	wg.Add(4)
 
-	var vodWatch float64
-	_ = db.QueryRowContext(ctx, `
-		SELECT coalesce(sum(total_watch_time), 0)
-		FROM public.watch_progress_daily
-		WHERE content_type = 'ondemand' AND bucket >= $1 AND bucket < $2
-	`, startTS, endTS).Scan(&vodWatch)
-	summary.VodWatchSeconds = int64(math.Round(vodWatch))
+	// 1. Exact VOD totals
+	go func() {
+		defer wg.Done()
+		_ = db.QueryRowContext(ctx, `
+			SELECT coalesce(sum(total_views), 0)::bigint,
+			       coalesce(sum(unique_users), 0)::bigint
+			FROM public.content_views_daily
+			WHERE content_type = 'ondemand' AND bucket >= $1 AND bucket < $2
+		`, startTS, endTS).Scan(&summary.VodViews, &summary.VodUsers)
+
+		var vodWatch float64
+		_ = db.QueryRowContext(ctx, `
+			SELECT coalesce(sum(total_watch_time), 0)
+			FROM public.watch_progress_daily
+			WHERE content_type = 'ondemand' AND bucket >= $1 AND bucket < $2
+		`, startTS, endTS).Scan(&vodWatch)
+		summary.VodWatchSeconds = int64(math.Round(vodWatch))
+	}()
+
+	// 2. Clean Watch Session duration distribution & average (filter out >4h stuck sessions)
+	go func() {
+		defer wg.Done()
+		var sessions, avgSec, lt1, m1_5, m5_15, m15_30, m30_60, h1_2, h2p int64
+		err := db.QueryRowContext(ctx, `
+			SELECT count(*)::bigint,
+			       coalesce(round(avg(total_watch_time_seconds)), 0)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds < 60)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds >= 60 AND total_watch_time_seconds < 300)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds >= 300 AND total_watch_time_seconds < 900)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds >= 900 AND total_watch_time_seconds < 1800)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds >= 1800 AND total_watch_time_seconds < 3600)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds >= 3600 AND total_watch_time_seconds < 7200)::bigint,
+			       count(*) FILTER (WHERE total_watch_time_seconds >= 7200)::bigint
+			FROM public.content_sessions
+			WHERE timestamp >= $1 AND timestamp < $2
+			  AND content_type IN ('tv', 'ondemand')
+			  AND total_watch_time_seconds > 0
+			  AND total_watch_time_seconds <= 14400
+		`, startTS, endTS).Scan(&sessions, &avgSec, &lt1, &m1_5, &m5_15, &m15_30, &m30_60, &h1_2, &h2p)
+		if err == nil && sessions > 0 {
+			summary.WatchSessions = sessions
+			summary.AverageWatchSeconds = avgSec
+			summary.WatchDistribution = buildOrderedBuckets("watch", lt1, m1_5, m5_15, m15_30, m30_60, h1_2, h2p)
+		}
+	}()
+
+	// 3. Exact Radio total listening time from minute-by-minute radio_nowplaying snapshots
+	go func() {
+		defer wg.Done()
+		var listenSec int64
+		err := db.QueryRowContext(ctx, `
+			SELECT coalesce(sum(listeners_total), 0)::bigint * 60
+			FROM public.radio_nowplaying
+			WHERE snapshot_at >= $1 AND snapshot_at < $2
+		`, startTS, endTS).Scan(&listenSec)
+		if err == nil && listenSec > 0 {
+			summary.TotalListenSeconds = listenSec
+		}
+	}()
+
+	// 4. Exact Radio session duration distribution & average from radio_listeners
+	go func() {
+		defer wg.Done()
+		var sessions, uniqUsers, avgSec, lt1, m1_5, m5_15, m15_30, m30_60, h1_2, h2p int64
+		err := db.QueryRowContext(ctx, `
+			WITH sess AS (
+				SELECT ip_hash, connected_on, max(connected_time) AS dur
+				FROM public.radio_listeners
+				WHERE snapshot_at >= $1 AND snapshot_at < $2
+				  AND connected_time > 0 AND connected_time <= 28800
+				GROUP BY ip_hash, connected_on
+			)
+			SELECT count(*)::bigint,
+			       count(distinct ip_hash)::bigint,
+			       coalesce(round(avg(dur)), 0)::bigint,
+			       count(*) FILTER (WHERE dur < 60)::bigint,
+			       count(*) FILTER (WHERE dur >= 60 AND dur < 300)::bigint,
+			       count(*) FILTER (WHERE dur >= 300 AND dur < 900)::bigint,
+			       count(*) FILTER (WHERE dur >= 900 AND dur < 1800)::bigint,
+			       count(*) FILTER (WHERE dur >= 1800 AND dur < 3600)::bigint,
+			       count(*) FILTER (WHERE dur >= 3600 AND dur < 7200)::bigint,
+			       count(*) FILTER (WHERE dur >= 7200)::bigint
+			FROM sess
+		`, startTS, endTS).Scan(&sessions, &uniqUsers, &avgSec, &lt1, &m1_5, &m5_15, &m15_30, &m30_60, &h1_2, &h2p)
+		if err == nil && sessions > 0 {
+			summary.ListenSessions = sessions
+			summary.ListenUsers = uniqUsers
+			summary.AverageListenSeconds = avgSec
+			summary.ListenDistribution = buildOrderedBuckets("listen", lt1, m1_5, m5_15, m15_30, m30_60, h1_2, h2p)
+		}
+	}()
+
+	wg.Wait()
+
+	varnishTvCacheMu.Lock()
+	varnishTvCache[cacheKey] = varnishTvCacheEntry{
+		summary:   summary,
+		expiresAt: time.Now().Add(60 * time.Second),
+	}
+	varnishTvCacheMu.Unlock()
 
 	return summary
 }
 
 // mergeVarnishTvAnalytics merges Varnish Live TV analytics (Web + Mobile + Smart TV)
-// into the getAdminAnalytics payload, mirroring mergeRadioAnalytics.
+// and accurate watch/listen duration distributions into the getAdminAnalytics payload.
 func (s *server) mergeVarnishTvAnalytics(merged map[string]any, tv *varnishTvSummary) {
-	if tv == nil || !tv.HasData {
+	if tv == nil {
 		return
 	}
 
-	// 1. Replace topContent TV rows with Varnish-backed TV shows, while keeping
-	// up to top 20 items per content type so neither TV, Radio, nor VOD gets squeezed out.
-	existingTC := asSlice(merged["topContent"])
-	var radioItems, vodItems, otherItems []any
-	for _, c := range existingTC {
-		ct := strings.ToLower(str(mapAny(c)["contentType"]))
-		switch ct {
-		case "tv":
-			// replaced by Varnish TV shows below
-		case "radio":
-			radioItems = append(radioItems, c)
-		case "ondemand":
-			vodItems = append(vodItems, c)
-		default:
-			otherItems = append(otherItems, c)
+	if tv.HasData {
+		// 1. Replace topContent TV rows with Varnish-backed TV shows, while keeping
+		// up to top 20 items per content type so neither TV, Radio, nor VOD gets squeezed out.
+		existingTC := asSlice(merged["topContent"])
+		var radioItems, vodItems, otherItems []any
+		for _, c := range existingTC {
+			ct := strings.ToLower(str(mapAny(c)["contentType"]))
+			switch ct {
+			case "tv":
+				// replaced by Varnish TV shows below
+			case "radio":
+				radioItems = append(radioItems, c)
+			case "ondemand":
+				vodItems = append(vodItems, c)
+			default:
+				otherItems = append(otherItems, c)
+			}
 		}
-	}
-	tvItems := make([]any, 0, minInt(len(tv.Shows), 20))
-	for i := 0; i < len(tv.Shows) && i < 20; i++ {
-		tvItems = append(tvItems, tv.Shows[i])
-	}
-	if len(radioItems) > 20 {
-		radioItems = radioItems[:20]
-	}
-	if len(vodItems) > 20 {
-		vodItems = vodItems[:20]
-	}
+		tvItems := make([]any, 0, minInt(len(tv.Shows), 20))
+		for i := 0; i < len(tv.Shows) && i < 20; i++ {
+			tvItems = append(tvItems, tv.Shows[i])
+		}
+		if len(radioItems) > 20 {
+			radioItems = radioItems[:20]
+		}
+		if len(vodItems) > 20 {
+			vodItems = vodItems[:20]
+		}
 
-	all := make([]any, 0, len(tvItems)+len(radioItems)+len(vodItems)+len(otherItems))
-	all = append(all, tvItems...)
-	all = append(all, radioItems...)
-	all = append(all, vodItems...)
-	all = append(all, otherItems...)
-	sort.SliceStable(all, func(i, j int) bool {
-		return num(mapAny(all[i])["views"]) > num(mapAny(all[j])["views"])
-	})
-	merged["topContent"] = all
-
-	// 2. Station performance: replace/insert Salt TV One & Salt TV Two with Varnish metrics.
-	existingSP := asSlice(merged["stationPerformance"])
-	spByName := map[string]map[string]any{}
-	for _, item := range existingSP {
-		m := mapAny(item)
-		name := str(m["name"])
-		if name != "" {
-			spByName[name] = m
-		}
-	}
-	for name, agg := range tv.StationStats {
-		spByName[name] = map[string]any{
-			"name":  name,
-			"views": agg.Views,
-			"time":  agg.WatchSeconds,
-		}
-	}
-	spList := make([]any, 0, len(spByName))
-	for _, m := range spByName {
-		spList = append(spList, m)
-	}
-	sort.SliceStable(spList, func(i, j int) bool {
-		return num(mapAny(spList[i])["views"]) > num(mapAny(spList[j])["views"])
-	})
-	merged["stationPerformance"] = spList
-
-	// 3. Content Type Breakdown: populate tv, radio, and ondemand cleanly.
-	var radioViews, radioUsers, radioWatch float64
-	existingCTB := asSlice(merged["contentTypeBreakdown"])
-	var radioCTB map[string]any
-	for _, item := range existingCTB {
-		m := mapAny(item)
-		if strings.ToLower(str(m["type"])) == "radio" {
-			radioCTB = m
-			radioViews = num(m["views"])
-			radioUsers = num(m["uniqueUsers"])
-			radioWatch = num(m["totalWatchTime"])
-			break
-		}
-	}
-	ctb := []any{
-		map[string]any{
-			"type":           "tv",
-			"views":          tv.TotalViews,
-			"uniqueUsers":    tv.EstimatedUsers,
-			"totalWatchTime": tv.TotalWatchSeconds,
-		},
-	}
-	if radioCTB != nil {
-		ctb = append(ctb, radioCTB)
-	}
-	if tv.VodViews > 0 || tv.VodWatchSeconds > 0 {
-		ctb = append(ctb, map[string]any{
-			"type":           "ondemand",
-			"views":          tv.VodViews,
-			"uniqueUsers":    tv.VodUsers,
-			"totalWatchTime": tv.VodWatchSeconds,
+		all := make([]any, 0, len(tvItems)+len(radioItems)+len(vodItems)+len(otherItems))
+		all = append(all, tvItems...)
+		all = append(all, radioItems...)
+		all = append(all, vodItems...)
+		all = append(all, otherItems...)
+		sort.SliceStable(all, func(i, j int) bool {
+			return num(mapAny(all[i])["views"]) > num(mapAny(all[j])["views"])
 		})
-	}
-	merged["contentTypeBreakdown"] = ctb
+		merged["topContent"] = all
 
-	// 4. Top-level KPIs (Overview & Watch Time pages):
-	// Total Watch Time (Video) = Varnish TV watch time + VOD watch time.
-	prevWatch := int64(num(merged["totalWatchTimeSeconds"]))
-	newWatch := tv.TotalWatchSeconds + tv.VodWatchSeconds
-	if newWatch > prevWatch {
-		merged["totalWatchTimeSeconds"] = newWatch
+		// 2. Station performance: replace/insert Salt TV One & Salt TV Two with Varnish metrics.
+		existingSP := asSlice(merged["stationPerformance"])
+		spByName := map[string]map[string]any{}
+		for _, item := range existingSP {
+			m := mapAny(item)
+			name := str(m["name"])
+			if name != "" {
+				spByName[name] = m
+			}
+		}
+		for name, agg := range tv.StationStats {
+			spByName[name] = map[string]any{
+				"name":  name,
+				"views": agg.Views,
+				"time":  agg.WatchSeconds,
+			}
+		}
+		spList := make([]any, 0, len(spByName))
+		for _, m := range spByName {
+			spList = append(spList, m)
+		}
+		sort.SliceStable(spList, func(i, j int) bool {
+			return num(mapAny(spList[i])["views"]) > num(mapAny(spList[j])["views"])
+		})
+		merged["stationPerformance"] = spList
+
+		// 3. Content Type Breakdown: populate tv, radio, and ondemand cleanly.
+		var radioViews, radioUsers float64
+		existingCTB := asSlice(merged["contentTypeBreakdown"])
+		var radioCTB map[string]any
+		for _, item := range existingCTB {
+			m := mapAny(item)
+			if strings.ToLower(str(m["type"])) == "radio" {
+				radioCTB = m
+				radioViews = num(m["views"])
+				radioUsers = num(m["uniqueUsers"])
+				if tv.TotalListenSeconds > 0 {
+					m["totalWatchTime"] = tv.TotalListenSeconds
+				}
+				break
+			}
+		}
+		ctb := []any{
+			map[string]any{
+				"type":           "tv",
+				"views":          tv.TotalViews,
+				"uniqueUsers":    tv.EstimatedUsers,
+				"totalWatchTime": tv.TotalWatchSeconds,
+			},
+		}
+		if radioCTB != nil {
+			ctb = append(ctb, radioCTB)
+		}
+		if tv.VodViews > 0 || tv.VodWatchSeconds > 0 {
+			ctb = append(ctb, map[string]any{
+				"type":           "ondemand",
+				"views":          tv.VodViews,
+				"uniqueUsers":    tv.VodUsers,
+				"totalWatchTime": tv.VodWatchSeconds,
+			})
+		}
+		merged["contentTypeBreakdown"] = ctb
+
+		// 4. Top-level KPIs (Overview & Watch Time pages):
+		prevWatch := int64(num(merged["totalWatchTimeSeconds"]))
+		newWatch := tv.TotalWatchSeconds + tv.VodWatchSeconds
+		if newWatch > prevWatch {
+			merged["totalWatchTimeSeconds"] = newWatch
+		}
+
+		prevViews := int64(num(merged["totalViews"]))
+		newViews := tv.TotalViews + tv.VodViews + int64(radioViews)
+		if newViews > prevViews {
+			merged["totalViews"] = newViews
+		}
+
+		prevUsers := int64(num(merged["uniqueUsers"]))
+		newUsers := tv.EstimatedUsers + tv.VodUsers + int64(radioUsers)
+		if newUsers > prevUsers {
+			merged["uniqueUsers"] = newUsers
+		}
+
+		// 5. Peak Viewing Hours (UTC 0..23): combine Varnish hourly peak traffic with app hours.
+		appHourly := map[int]int64{}
+		for _, hItem := range asSlice(merged["peakViewingHours"]) {
+			m := mapAny(hItem)
+			h := int(num(m["hour"]))
+			if h >= 0 && h < 24 {
+				appHourly[h] = int64(num(m["views"]))
+			}
+		}
+		peakHours := make([]any, 0, 24)
+		for h := 0; h < 24; h++ {
+			v := tv.HourlyViews[h]
+			if appHourly[h] > v {
+				v = appHourly[h]
+			}
+			peakHours = append(peakHours, map[string]any{
+				"hour":  h,
+				"views": v,
+			})
+		}
+		merged["peakViewingHours"] = peakHours
+		merged["tvSource"] = "varnish_snapshots"
 	}
 
-	// Total Views = TV (Varnish Web+App) + VOD + Radio.
-	prevViews := int64(num(merged["totalViews"]))
-	newViews := tv.TotalViews + tv.VodViews + int64(radioViews)
-	if newViews > prevViews {
-		merged["totalViews"] = newViews
-	}
-
-	// Unique Users = max(app uniqueUsers, Varnish daily peak TV + VOD + Radio).
-	prevUsers := int64(num(merged["uniqueUsers"]))
-	newUsers := tv.EstimatedUsers + tv.VodUsers + int64(radioUsers)
-	if newUsers > prevUsers {
-		merged["uniqueUsers"] = newUsers
-	}
-
-	// Keep radio watch time undisturbed; refresh averageWatchTimeSeconds if 0.
-	if num(merged["averageWatchTimeSeconds"]) == 0 && tv.TotalViews > 0 {
+	// 6. Accurate Average Watch Time (clean <=4h sessions, fallback to TV watch/views)
+	if tv.AverageWatchSeconds > 0 {
+		merged["averageWatchTimeSeconds"] = tv.AverageWatchSeconds
+	} else if tv.TotalViews > 0 {
 		merged["averageWatchTimeSeconds"] = tv.TotalWatchSeconds / tv.TotalViews
 	}
-	_ = radioWatch
 
-	// 5. Peak Viewing Hours (UTC 0..23): combine Varnish hourly peak traffic with app hours.
-	appHourly := map[int]int64{}
-	for _, hItem := range asSlice(merged["peakViewingHours"]) {
-		m := mapAny(hItem)
-		h := int(num(m["hour"]))
-		if h >= 0 && h < 24 {
-			appHourly[h] = int64(num(m["views"]))
+	// 7. Accurate Radio Listening Time & Average Listening Session (date-range filtered!)
+	if tv.TotalListenSeconds > 0 {
+		merged["totalListeningTimeSeconds"] = tv.TotalListenSeconds
+	} else if num(merged["totalListeningTimeSeconds"]) == 0 {
+		// Fallback to radio contentTypeBreakdown totalWatchTime if nowplaying empty
+		for _, item := range asSlice(merged["contentTypeBreakdown"]) {
+			m := mapAny(item)
+			if strings.ToLower(str(m["type"])) == "radio" && num(m["totalWatchTime"]) > 0 {
+				merged["totalListeningTimeSeconds"] = int64(num(m["totalWatchTime"]))
+				break
+			}
 		}
 	}
-	peakHours := make([]any, 0, 24)
-	for h := 0; h < 24; h++ {
-		v := tv.HourlyViews[h]
-		if appHourly[h] > v {
-			v = appHourly[h]
+	if tv.AverageListenSeconds > 0 {
+		merged["averageListeningTimeSeconds"] = tv.AverageListenSeconds
+	} else if tv.ListenSessions > 0 && tv.TotalListenSeconds > 0 {
+		merged["averageListeningTimeSeconds"] = tv.TotalListenSeconds / tv.ListenSessions
+	}
+
+	// 8. Total Sessions across Watch + Listen
+	if tv.WatchSessions > 0 {
+		merged["watchSessions"] = tv.WatchSessions
+	}
+	if tv.ListenSessions > 0 {
+		merged["listenSessions"] = tv.ListenSessions
+	}
+	if totalSess := tv.WatchSessions + tv.ListenSessions; totalSess > 0 {
+		merged["totalSessions"] = totalSess
+	}
+
+	// 8b. Replace hardcoded 85% completion rates with real Live TV audience retention rates
+	if len(tv.CompletionRates) > 0 {
+		arr := make([]any, 0, len(tv.CompletionRates))
+		for _, item := range tv.CompletionRates {
+			arr = append(arr, item)
 		}
-		peakHours = append(peakHours, map[string]any{
-			"hour":  h,
-			"views": v,
+		merged["topCompletionRates"] = arr
+	}
+
+	// 9. Ordered Watch & Listen Session Duration Distribution (date-range accurate!)
+	dist := make([]any, 0, 14)
+	for _, b := range tv.WatchDistribution {
+		dist = append(dist, map[string]any{
+			"category": b.Category,
+			"range":    b.Range,
+			"count":    b.Count,
 		})
 	}
-	merged["peakViewingHours"] = peakHours
-	merged["tvSource"] = "varnish_snapshots"
+	if len(tv.ListenDistribution) > 0 {
+		for _, b := range tv.ListenDistribution {
+			dist = append(dist, map[string]any{
+				"category": b.Category,
+				"range":    b.Range,
+				"count":    b.Count,
+			})
+		}
+	} else {
+		// Keep existing radio fallback buckets if radio_listeners had no rows in range
+		for _, item := range asSlice(merged["watchTimeDistribution"]) {
+			if str(mapAny(item)["category"]) == "listen" {
+				dist = append(dist, item)
+			}
+		}
+	}
+	if len(dist) > 0 {
+		merged["watchTimeDistribution"] = dist
+	}
 }

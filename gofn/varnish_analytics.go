@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -13,10 +15,20 @@ import (
 )
 
 type VarnishViewerSession struct {
-	Stream    string // "stream" or "stream2"
-	ClientIP  string // e.g. "154.72.217.98"
-	SessionID string // e.g. "75_" or "105_oIXQSGmJ"
-	LastSeen  time.Time
+	Stream       string // "stream" or "stream2"
+	ClientIP     string // e.g. "154.72.217.98"
+	SessionID    string // e.g. "75_" or "105_oIXQSGmJ"
+	SessionStart time.Time
+	LastSeen     time.Time
+	SessionSaved bool
+}
+
+type endedVarnishSession struct {
+	Stream          string
+	ClientIP        string
+	SessionStart    time.Time
+	SessionEnd      time.Time
+	DurationSeconds int64
 }
 
 type MinuteSnapshot struct {
@@ -230,18 +242,134 @@ func (vt *VarnishWindowTracker) RecordHit(ip, rawURI string) {
 
 	key := fmt.Sprintf("%s:%s:%s", stream, ip, sessionID)
 
+	now := time.Now()
 	vt.mu.Lock()
 	defer vt.mu.Unlock()
 	if sess, ok := vt.sessions[key]; ok {
-		sess.LastSeen = time.Now()
+		if sess.SessionSaved || now.Sub(sess.LastSeen) > 90*time.Second {
+			sess.SessionStart = now
+			sess.SessionSaved = false
+		}
+		sess.LastSeen = now
 	} else {
 		vt.sessions[key] = &VarnishViewerSession{
-			Stream:    stream,
-			ClientIP:  ip,
-			SessionID: sessionID,
-			LastSeen:  time.Now(),
+			Stream:       stream,
+			ClientIP:     ip,
+			SessionID:    sessionID,
+			SessionStart: now,
+			LastSeen:     now,
 		}
 	}
+}
+
+// HarvestEndedSessions finds Varnish viewer sessions that have been idle for
+// at least idleThreshold (e.g. 90s), marks them saved without removing them
+// from the 120-minute GeoIP window, and returns their duration records.
+func (vt *VarnishWindowTracker) HarvestEndedSessions(idleThreshold time.Duration) []endedVarnishSession {
+	now := time.Now()
+	cutoff := now.Add(-idleThreshold)
+
+	vt.mu.Lock()
+	defer vt.mu.Unlock()
+
+	var ended []endedVarnishSession
+	for _, sess := range vt.sessions {
+		if sess.SessionSaved || !sess.LastSeen.Before(cutoff) {
+			continue
+		}
+		sess.SessionSaved = true
+		start := sess.SessionStart
+		if start.IsZero() {
+			start = sess.LastSeen
+		}
+		dur := int64(sess.LastSeen.Sub(start).Seconds())
+		if dur < 15 {
+			dur = 15 // minimum 1 HLS segment window
+		}
+		if dur > 14400 {
+			dur = 14400 // cap at 4 hours
+		}
+		ended = append(ended, endedVarnishSession{
+			Stream:          sess.Stream,
+			ClientIP:        sess.ClientIP,
+			SessionStart:    start,
+			SessionEnd:      sess.LastSeen,
+			DurationSeconds: dur,
+		})
+	}
+	return ended
+}
+
+// startVarnishSessionHarvester periodically persists ended Varnish Live TV
+// sessions (Web + Mobile + Smart TV) into TimescaleDB content_sessions.
+func (s *server) startVarnishSessionHarvester() {
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			ended := globalVarnishTracker.HarvestEndedSessions(90 * time.Second)
+			if len(ended) == 0 {
+				continue
+			}
+			now := time.Now().UTC()
+			epgCtx, epgCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			epgByStation := s.getTvEpgCached(epgCtx)
+			epgCancel()
+
+			rows := make([]map[string]any, 0, len(ended))
+			for _, es := range ended {
+				sum := sha256.Sum256([]byte(es.ClientIP))
+				uid := "tv_" + hex.EncodeToString(sum[:8])
+				station := "Salt TV One"
+				cid := "Salt TV One"
+				if es.Stream == "stream2" {
+					station = "Salt TV Two"
+					cid = "Salt TV Two"
+				}
+				var progDur any
+				if matched := matchTvEpgProgram(epgByStation[station], es.SessionEnd); matched != nil {
+					if matched.TvProgramID != "" {
+						cid = matched.TvProgramID
+					} else if strings.TrimSpace(matched.ProgramName) != "" {
+						cid = strings.TrimSpace(matched.ProgramName)
+					}
+					if sMin, ok1 := parseHHMMMinutes(matched.StartTime); ok1 {
+						if eMin, ok2 := parseHHMMMinutes(matched.EndTime); ok2 {
+							durMin := eMin - sMin
+							if durMin <= 0 {
+								durMin += 1440
+							}
+							progDur = float64(durMin * 60)
+						}
+					}
+				}
+				rows = append(rows, map[string]any{
+					"user_id":                  uid,
+					"content_id":               cid,
+					"content_type":             "tv",
+					"session_start_time":       es.SessionStart.UTC(),
+					"total_watch_time_seconds": float64(es.DurationSeconds),
+					"end_reason":               "stream_ended",
+					"program_duration_seconds": progDur,
+					"timestamp":                es.SessionEnd.UTC(),
+					"received_at":              now,
+				})
+			}
+			if s.outbox != nil {
+				payload := analyticsRowsJob{Table: "content_sessions", Rows: rows, ReceivedAt: now}
+				dedupe := fmt.Sprintf("varnish_sess|%d|%d", now.Unix(), len(rows))
+				if _, err := s.outbox.Enqueue(outboxKindAnalyticsRows, dedupe, payload, now); err != nil {
+					log.Printf("[VarnishSessions] outbox enqueue failed: %v", err)
+				}
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := s.insertRowsJSON(ctx, "content_sessions", rows); err != nil {
+					log.Printf("[VarnishSessions] insert failed: %v", err)
+				}
+				cancel()
+			}
+		}
+	}()
 }
 
 // CleanupExpired prunes sessions older than windowDuration.

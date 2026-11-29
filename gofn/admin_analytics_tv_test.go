@@ -83,6 +83,13 @@ func TestAggregateVarnishTvRowsAndMerge(t *testing.T) {
 	sum.VodViews = 12
 	sum.VodUsers = 5
 	sum.VodWatchSeconds = 600
+	sum.WatchSessions = 20
+	sum.AverageWatchSeconds = 450
+	sum.WatchDistribution = buildOrderedBuckets("watch", 5, 6, 4, 3, 2, 0, 0)
+	sum.TotalListenSeconds = 120000
+	sum.ListenSessions = 100
+	sum.AverageListenSeconds = 694
+	sum.ListenDistribution = buildOrderedBuckets("listen", 30, 35, 20, 10, 5, 0, 0)
 
 	merged := map[string]any{
 		"totalViews":            float64(10),
@@ -123,5 +130,46 @@ func TestAggregateVarnishTvRowsAndMerge(t *testing.T) {
 	tc := asSlice(merged["topContent"])
 	if len(tc) != 5 {
 		t.Fatalf("expected 5 topContent entries, got %d", len(tc))
+	}
+	if int64(num(merged["averageWatchTimeSeconds"])) != 450 {
+		t.Fatalf("expected averageWatchTimeSeconds=450, got %v", merged["averageWatchTimeSeconds"])
+	}
+	if int64(num(merged["totalListeningTimeSeconds"])) != 120000 || int64(num(merged["averageListeningTimeSeconds"])) != 694 {
+		t.Fatalf("unexpected listening totals: total=%v avg=%v", merged["totalListeningTimeSeconds"], merged["averageListeningTimeSeconds"])
+	}
+	if int64(num(merged["totalSessions"])) != 120 {
+		t.Fatalf("expected totalSessions=120, got %v", merged["totalSessions"])
+	}
+	if len(asSlice(merged["watchTimeDistribution"])) != 14 {
+		t.Fatalf("expected 14 watchTimeDistribution entries (7 watch + 7 listen), got %d", len(asSlice(merged["watchTimeDistribution"])))
+	}
+}
+
+func TestVarnishSessionHarvester(t *testing.T) {
+	vt := &VarnishWindowTracker{sessions: map[string]*VarnishViewerSession{}}
+	now := time.Now()
+	vt.sessions["stream:1.2.3.4:"] = &VarnishViewerSession{
+		Stream:       "stream",
+		ClientIP:     "1.2.3.4",
+		SessionStart: now.Add(-15 * time.Minute),
+		LastSeen:     now.Add(-2 * time.Minute),
+	}
+	vt.sessions["stream2:5.6.7.8:"] = &VarnishViewerSession{
+		Stream:       "stream2",
+		ClientIP:     "5.6.7.8",
+		SessionStart: now.Add(-5 * time.Minute),
+		LastSeen:     now.Add(-10 * time.Second), // still active
+	}
+
+	ended := vt.HarvestEndedSessions(90 * time.Second)
+	if len(ended) != 1 {
+		t.Fatalf("expected 1 ended session, got %d", len(ended))
+	}
+	if ended[0].Stream != "stream" || ended[0].DurationSeconds != 780 {
+		t.Fatalf("unexpected ended session: %+v", ended[0])
+	}
+	// Second harvest should not double-emit
+	if second := vt.HarvestEndedSessions(90 * time.Second); len(second) != 0 {
+		t.Fatalf("expected 0 sessions on second harvest, got %d", len(second))
 	}
 }
