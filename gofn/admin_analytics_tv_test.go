@@ -203,9 +203,20 @@ func TestVarnishRecordHitWithUAAndPreviewFilter(t *testing.T) {
 		vt.RecordHitWithUA(pIP, pURI, pUA)
 	}
 
+	// Brand-new burst (<15s sustained playback, e.g. Home prewarm) must be filtered out
+	s1, s2 = vt.CurrentCounts()
+	if s1 != 0 || s2 != 0 {
+		t.Fatalf("expected (0, 0) viewers before 15s sustained playback, got (%d, %d)", s1, s2)
+	}
+
+	// Simulate sustained playback (>= 15s) for both devices
+	for _, sess := range vt.sessions {
+		sess.SessionStart = sess.LastSeen.Add(-20 * time.Second)
+	}
+
 	s1, s2 = vt.CurrentCounts()
 	if s1 != 0 || s2 != 2 {
-		t.Fatalf("expected (0, 2) viewers for Mac Firefox + iPhone on same IP, got (%d, %d)", s1, s2)
+		t.Fatalf("expected (0, 2) viewers for Mac Firefox + iPhone on same IP after >=15s, got (%d, %d)", s1, s2)
 	}
 
 	// Verify platform & client breakdown on GetStats

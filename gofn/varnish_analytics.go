@@ -48,6 +48,15 @@ type VarnishWindowTracker struct {
 	lastSnapshot time.Time
 }
 
+// varnishMinSustainedPlayback is the minimum continuous playback span required
+// before a Varnish session counts as an active live viewer (filters out short
+// Home-screen prewarm bursts, accidental taps, and quick probes).
+const varnishMinSustainedPlayback = 15 * time.Second
+
+func (sess *VarnishViewerSession) isSustained() bool {
+	return sess != nil && !sess.SessionStart.IsZero() && sess.LastSeen.Sub(sess.SessionStart) >= varnishMinSustainedPlayback
+}
+
 var globalVarnishTracker = &VarnishWindowTracker{
 	sessions: make(map[string]*VarnishViewerSession),
 }
@@ -65,7 +74,7 @@ func (vt *VarnishWindowTracker) RecordMinuteSnapshot() {
 	s1 := 0
 	s2 := 0
 	for _, sess := range vt.sessions {
-		if sess.LastSeen.After(cutoff) {
+		if sess.LastSeen.After(cutoff) && sess.isSustained() {
 			if sess.Stream == "stream" {
 				s1++
 			} else if sess.Stream == "stream2" {
@@ -95,7 +104,7 @@ func (vt *VarnishWindowTracker) CurrentCounts() (int, int) {
 	cutoff := time.Now().Add(-30 * time.Second)
 	s1, s2 := 0, 0
 	for _, sess := range vt.sessions {
-		if sess.LastSeen.After(cutoff) {
+		if sess.LastSeen.After(cutoff) && sess.isSustained() {
 			if sess.Stream == "stream" {
 				s1++
 			} else if sess.Stream == "stream2" {
@@ -175,7 +184,7 @@ func (vt *VarnishWindowTracker) GetHistory(requestedMinutes int) []map[string]an
 		s2 := 0
 		cutoffSess := time.Now().Add(-30 * time.Second)
 		for _, sess := range vt.sessions {
-			if sess.LastSeen.After(cutoffSess) {
+			if sess.LastSeen.After(cutoffSess) && sess.isSustained() {
 				if sess.Stream == "stream" {
 					s1++
 				} else if sess.Stream == "stream2" {
@@ -412,8 +421,8 @@ func (vt *VarnishWindowTracker) HarvestEndedSessions(idleThreshold time.Duration
 			start = sess.LastSeen
 		}
 		dur := int64(sess.LastSeen.Sub(start).Seconds())
-		if dur < 15 {
-			dur = 15 // minimum 1 HLS segment window
+		if dur < int64(varnishMinSustainedPlayback.Seconds()) {
+			continue // Ignore short prewarm bursts / accidental taps (<15s)
 		}
 		if dur > 14400 {
 			dur = 14400 // cap at 4 hours
@@ -532,7 +541,7 @@ func (vt *VarnishWindowTracker) GetActiveViewerIPs(windowDuration time.Duration)
 	cutoff := time.Now().Add(-windowDuration)
 	ipMap := make(map[string]bool)
 	for _, sess := range vt.sessions {
-		if sess.LastSeen.After(cutoff) {
+		if sess.LastSeen.After(cutoff) && sess.isSustained() {
 			if sess.ClientIP != "" && sess.ClientIP != "-" {
 				ipMap[sess.ClientIP] = true
 			}
@@ -587,7 +596,7 @@ func (vt *VarnishWindowTracker) GetStats(windowDuration time.Duration) LiveStats
 	total := 0
 
 	for _, sess := range vt.sessions {
-		if sess.LastSeen.After(cutoff) {
+		if sess.LastSeen.After(cutoff) && sess.isSustained() {
 			total++
 			cat := sess.Category
 			if cat == "" {
