@@ -127,9 +127,11 @@ create table if not exists public.epg_metadata (
 create index if not exists epg_metadata_station_idx on public.epg_metadata (station_name);
 
 -- =============================================================
--- Continuous aggregate summary views for ultra-fast analytics queries
+-- Continuous aggregate summary views for ultra-fast analytics queries.
+-- materialized_only = false ensures today's open 1-day bucket merges real-time
+-- raw rows on top of materialized historical days.
 CREATE MATERIALIZED VIEW IF NOT EXISTS public.watch_progress_daily
-WITH (timescaledb.continuous) AS
+WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
 SELECT
   time_bucket('1 day', timestamp) AS bucket,
   content_id,
@@ -138,6 +140,8 @@ SELECT
 FROM public.watch_progress
 GROUP BY 1, 2, 3;
 
+ALTER MATERIALIZED VIEW public.watch_progress_daily SET (timescaledb.materialized_only = false);
+
 SELECT add_continuous_aggregate_policy('public.watch_progress_daily',
   start_offset => INTERVAL '90 days',
   end_offset => INTERVAL '0s',
@@ -145,7 +149,7 @@ SELECT add_continuous_aggregate_policy('public.watch_progress_daily',
   if_not_exists => true);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS public.content_views_daily
-WITH (timescaledb.continuous) AS
+WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
 SELECT
   time_bucket('1 day', timestamp) AS bucket,
   content_id,
@@ -155,6 +159,8 @@ SELECT
 FROM public.content_views
 GROUP BY 1, 2, 3;
 
+ALTER MATERIALIZED VIEW public.content_views_daily SET (timescaledb.materialized_only = false);
+
 SELECT add_continuous_aggregate_policy('public.content_views_daily',
   start_offset => INTERVAL '90 days',
   end_offset => INTERVAL '0s',
@@ -162,7 +168,7 @@ SELECT add_continuous_aggregate_policy('public.content_views_daily',
   if_not_exists => true);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS public.content_sessions_daily
-WITH (timescaledb.continuous) AS
+WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
 SELECT
   time_bucket('1 day', timestamp) AS bucket,
   content_id,
@@ -172,6 +178,8 @@ SELECT
   sum(total_watch_time_seconds) AS total_watch_time
 FROM public.content_sessions
 GROUP BY 1, 2, 3, 4;
+
+ALTER MATERIALIZED VIEW public.content_sessions_daily SET (timescaledb.materialized_only = false);
 
 SELECT add_continuous_aggregate_policy('public.content_sessions_daily',
   start_offset => INTERVAL '90 days',

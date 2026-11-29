@@ -48,10 +48,11 @@ func (s *server) handleGetAdminAnalytics(w http.ResponseWriter, r *http.Request)
 		snapData   map[string]any
 		nowPlaying map[string]any
 		hasNowPlay bool
+		tvData     *varnishTvSummary
 	)
 
-	// Fan out all 5 sub-queries in parallel
-	wg.Add(5)
+	// Fan out all 6 sub-queries in parallel
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		appPayload, appErr = s.radioRPCPayload(ctx, "get_analytics_metrics", []string{"p_days", "p_start", "p_end"}, metricsArgs, metricsCacheTTL)
@@ -71,6 +72,12 @@ func (s *server) handleGetAdminAnalytics(w http.ResponseWriter, r *http.Request)
 	go func() {
 		defer wg.Done()
 		nowPlaying, hasNowPlay = s.fetchLiveNowPlaying(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		startStr, _ := pStart.(string)
+		endStr, _ := pEnd.(string)
+		tvData = s.fetchVarnishTvAnalytics(ctx, days, startStr, endStr)
 	}()
 	wg.Wait()
 
@@ -95,6 +102,9 @@ func (s *server) handleGetAdminAnalytics(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.mergeRadioAnalytics(merged, radioData, showsData, snapData)
+
+	// Merge Live TV Varnish snapshots (Web + Mobile + Smart TV) mapped to TV EPG
+	s.mergeVarnishTvAnalytics(merged, tvData)
 
 	// Enrich on-demand rows with episode thumbnails
 	s.enrichOndemandThumbnails(ctx, merged)
@@ -256,9 +266,6 @@ func (s *server) mergeRadioAnalytics(merged map[string]any, radioData, showsData
 			sort.SliceStable(all, func(i, j int) bool {
 				return num(mapAny(all[i])["views"]) > num(mapAny(all[j])["views"])
 			})
-			if len(all) > 40 {
-				all = all[:40]
-			}
 			merged["topContent"] = all
 		}
 
