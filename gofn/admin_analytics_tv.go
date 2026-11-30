@@ -32,6 +32,10 @@ type varnishTvSummary struct {
 	TotalWatchSeconds       int64
 	EstimatedUsers          int64
 	HourlyViews             [24]int64
+	HourlyTvAvg             [24]int64
+	HourlyTvPeak            [24]int64
+	HourlyRadioAvg          [24]int64
+	HourlyRadioPeak         [24]int64
 	VodViews                int64
 	VodUsers                int64
 	VodWatchSeconds         int64
@@ -290,18 +294,31 @@ func aggregateVarnishTvRows(rows []varnishSnapshotRow, epgByStation map[string][
 		}
 	}
 
-	// Daily combined peak viewers & hourly combined peak viewers (per day, summed across days)
+	// Daily combined peak viewers & hourly concurrent avg/peak (UTC 0..23)
 	dailyCombinedPeak := map[string]int64{}
 	dayHourCombinedPeak := map[string]int64{} // key: "YYYY-MM-DD|HH"
+	var tvHourSum [24]int64
+	var tvHourCnt [24]int64
 	for minUnix, combined := range minuteCombined {
 		t := time.Unix(minUnix, 0).UTC()
+		h := t.Hour()
+		tvHourSum[h] += combined
+		tvHourCnt[h]++
+		if combined > out.HourlyTvPeak[h] {
+			out.HourlyTvPeak[h] = combined
+		}
 		dayKey := t.Format("2006-01-02")
 		if combined > dailyCombinedPeak[dayKey] {
 			dailyCombinedPeak[dayKey] = combined
 		}
-		dhKey := dayKey + "|" + strconv.Itoa(t.Hour())
+		dhKey := dayKey + "|" + strconv.Itoa(h)
 		if combined > dayHourCombinedPeak[dhKey] {
 			dayHourCombinedPeak[dhKey] = combined
+		}
+	}
+	for h := 0; h < 24; h++ {
+		if tvHourCnt[h] > 0 {
+			out.HourlyTvAvg[h] = int64(math.Round(float64(tvHourSum[h]) / float64(tvHourCnt[h])))
 		}
 	}
 	for _, peak := range dailyCombinedPeak {
@@ -549,17 +566,37 @@ func (s *server) fetchVarnishTvAnalytics(ctx context.Context, days int, startDat
 		}
 	}()
 
-	// 3. Exact Radio total listening time from minute-by-minute radio_nowplaying snapshots
+	// 3. Exact Radio total listening time + clean hourly avg/peak from radio_nowplaying snapshots
 	go func() {
 		defer wg.Done()
-		var listenSec int64
-		err := db.QueryRowContext(ctx, `
-			SELECT coalesce(sum(listeners_total), 0)::bigint * 60
+		rRows, err := db.QueryContext(ctx, `
+			SELECT extract(hour from snapshot_at AT TIME ZONE 'UTC')::int AS hr,
+			       coalesce(sum(listeners_total), 0)::bigint * 60 AS listen_sec,
+			       coalesce(round(avg(listeners_total)), 0)::bigint AS avg_l,
+			       coalesce(max(listeners_total), 0)::bigint AS peak_l
 			FROM public.radio_nowplaying
 			WHERE snapshot_at >= $1 AND snapshot_at < $2
-		`, startTS, endTS).Scan(&listenSec)
-		if err == nil && listenSec > 0 {
-			summary.TotalListenSeconds = listenSec
+			  AND listeners_total > 0
+			GROUP BY 1
+		`, startTS, endTS)
+		if err != nil {
+			return
+		}
+		defer rRows.Close()
+		var totalSec int64
+		for rRows.Next() {
+			var hr int
+			var sec, avgL, peakL int64
+			if err := rRows.Scan(&hr, &sec, &avgL, &peakL); err == nil {
+				totalSec += sec
+				if hr >= 0 && hr < 24 {
+					summary.HourlyRadioAvg[hr] = avgL
+					summary.HourlyRadioPeak[hr] = peakL
+				}
+			}
+		}
+		if totalSec > 0 {
+			summary.TotalListenSeconds = totalSec
 		}
 	}()
 
@@ -653,26 +690,49 @@ func (s *server) mergeVarnishTvAnalytics(merged map[string]any, tv *varnishTvSum
 		})
 		merged["topContent"] = all
 
-		// 2. Station performance: replace/insert Salt TV One & Salt TV Two with Varnish metrics.
-		existingSP := asSlice(merged["stationPerformance"])
-		spByName := map[string]map[string]any{}
-		for _, item := range existingSP {
+		// 2. Station performance: build strictly from clean sources (Varnish TV,
+		// AzuraCast Radio, On-Demand VOD) and drop legacy unmapped 'Other' rows.
+		var legacyRadioViews, legacyRadioTime int64
+		for _, item := range asSlice(merged["stationPerformance"]) {
 			m := mapAny(item)
-			name := str(m["name"])
-			if name != "" {
-				spByName[name] = m
+			if str(m["name"]) == "Salt FM" {
+				legacyRadioViews = int64(num(m["views"]))
+				legacyRadioTime = int64(num(m["time"]))
+				break
 			}
 		}
+		spList := make([]any, 0, 4)
 		for name, agg := range tv.StationStats {
-			spByName[name] = map[string]any{
+			spList = append(spList, map[string]any{
 				"name":  name,
+				"type":  "tv",
 				"views": agg.Views,
 				"time":  agg.WatchSeconds,
-			}
+			})
 		}
-		spList := make([]any, 0, len(spByName))
-		for _, m := range spByName {
-			spList = append(spList, m)
+		radioSpViews := tv.ListenSessions
+		if radioSpViews == 0 {
+			radioSpViews = legacyRadioViews
+		}
+		radioSpTime := tv.TotalListenSeconds
+		if radioSpTime == 0 {
+			radioSpTime = legacyRadioTime
+		}
+		if radioSpViews > 0 || radioSpTime > 0 {
+			spList = append(spList, map[string]any{
+				"name":  "Salt FM",
+				"type":  "radio",
+				"views": radioSpViews,
+				"time":  radioSpTime,
+			})
+		}
+		if tv.VodViews > 0 || tv.VodWatchSeconds > 0 {
+			spList = append(spList, map[string]any{
+				"name":  "On-Demand (VOD)",
+				"type":  "ondemand",
+				"views": tv.VodViews,
+				"time":  tv.VodWatchSeconds,
+			})
 		}
 		sort.SliceStable(spList, func(i, j int) bool {
 			return num(mapAny(spList[i])["views"]) > num(mapAny(spList[j])["views"])
@@ -735,24 +795,22 @@ func (s *server) mergeVarnishTvAnalytics(merged map[string]any, tv *varnishTvSum
 			merged["uniqueUsers"] = newUsers
 		}
 
-		// 5. Peak Viewing Hours (UTC 0..23): combine Varnish hourly peak traffic with app hours.
-		appHourly := map[int]int64{}
-		for _, hItem := range asSlice(merged["peakViewingHours"]) {
-			m := mapAny(hItem)
-			h := int(num(m["hour"]))
-			if h >= 0 && h < 24 {
-				appHourly[h] = int64(num(m["views"]))
-			}
-		}
+		// 5. Peak Viewing Hours (UTC 0..23): strictly from clean Varnish Live TV
+		// + AzuraCast Radio concurrent snapshots (never overwritten by legacy content_views).
 		peakHours := make([]any, 0, 24)
 		for h := 0; h < 24; h++ {
-			v := tv.HourlyViews[h]
-			if appHourly[h] > v {
-				v = appHourly[h]
-			}
+			tvAvg := tv.HourlyTvAvg[h]
+			tvPeak := tv.HourlyTvPeak[h]
+			rAvg := tv.HourlyRadioAvg[h]
+			rPeak := tv.HourlyRadioPeak[h]
 			peakHours = append(peakHours, map[string]any{
-				"hour":  h,
-				"views": v,
+				"hour":      h,
+				"views":     tvAvg + rAvg,
+				"peak":      tvPeak + rPeak,
+				"tvAvg":     tvAvg,
+				"tvPeak":    tvPeak,
+				"radioAvg":  rAvg,
+				"radioPeak": rPeak,
 			})
 		}
 		merged["peakViewingHours"] = peakHours
