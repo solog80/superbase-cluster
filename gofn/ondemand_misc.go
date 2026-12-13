@@ -133,7 +133,9 @@ func (s *server) signSfxUrl(ctx context.Context, videoURL string) (string, error
 }
 
 // sfxHMAC reproduces the Cloudflare sfx-signed-urls worker's sign():
-//   token = base64url( HMAC-SHA256(key=secret, data="${path}:${exp}") )
+//
+//	token = base64url( HMAC-SHA256(key=secret, data="${path}:${exp}") )
+//
 // This lets the Go mesh mint byte-identical tokens to the worker, so clients
 // (and any worker still validating) accept them.
 func sfxHMAC(path string, exp int64, secret string) string {

@@ -33,9 +33,12 @@ type server struct {
 	osInsecure bool
 	osClient   *http.Client
 
-	tsdb   *tsdbConn
-	outbox *outbox
-	mail   *mailer
+	tsdb                 *tsdbConn
+	outbox               *outbox
+	mail                 *mailer
+	wa                   *openWAClient
+	whatsappMu           sync.Mutex
+	whatsappStoryMediaMu sync.Mutex
 
 	emailTableWarnOnce sync.Once
 
@@ -104,6 +107,7 @@ func main() {
 		osInsecure:   os.Getenv("OPENSEARCH_INSECURE") == "1",
 		tsdb:         tsdb,
 		mail:         newMailer(),
+		wa:           newOpenWAClient(),
 		adsCache:     map[string]adsCacheEntry{},
 		rpcCache:     map[string]rpcCacheEntry{},
 		epgCache:     map[string]epgCacheEntry{},
@@ -147,7 +151,12 @@ func main() {
 	s.startChatScheduler()
 	s.startNotificationStaleCleanup()
 	s.startSystemEmailPollers()
+	s.startWhatsAppOutbox(runCtx)
+	s.startWhatsAppStoryMedia(runCtx)
 	s.startPaymentMaintenance()
+	s.startStoryDownloader(runCtx)
+	s.startStoryUploadCleanup(runCtx)
+	s.startUserIndexPoller(runCtx)
 
 	go globalVarnishTracker.StartCleanupLoop(15*time.Second, 120*time.Minute)
 	s.startVarnishSessionHarvester()
@@ -222,6 +231,8 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.handleYoWebhook(w, r, true)
 	case "momoCallback":
 		s.handleMomoCallback(w, r)
+	case "openwaWebhook":
+		s.handleOpenWAWebhook(w, r)
 	case "catalog":
 		s.handleCatalog(w, r)
 	case "searchUsers":
@@ -336,6 +347,12 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleSendSystemEmail(w, r)
+	case "sendWhatsAppTest":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: Admin access required"})
+			return
+		}
+		s.handleSendWhatsAppTest(w, r)
 	case "getAnalyticsMetrics":
 		s.handleGetAnalyticsMetrics(w, r)
 	case "getFirebaseAnalytics":
@@ -521,6 +538,158 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "On-demand cache refreshed", "timestamp": time.Now().UTC().Format(time.RFC3339)})
 		}
+	case "listReporters", "getReporter", "createReporter", "updateReporter", "createReporterInvite", "validateReporterInvite", "claimReporterInvite":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: Admin access required"})
+			return
+		}
+		switch name {
+		case "listReporters":
+			s.handleListReporters(w, r)
+		case "getReporter":
+			s.handleGetReporter(w, r)
+		case "createReporter":
+			s.handleCreateReporter(w, r)
+		case "updateReporter":
+			s.handleUpdateReporter(w, r)
+		case "createReporterInvite":
+			s.handleCreateReporterInvite(w, r)
+		case "validateReporterInvite":
+			s.handleValidateReporterInvite(w, r)
+		case "claimReporterInvite":
+			s.handleClaimReporterInvite(w, r)
+		}
+	case "listStories", "getStory", "createStory", "updateStory", "submitStory", "withdrawStory", "deleteStory", "createStoryDownload", "listStoryDownloads":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		switch name {
+		case "listStories":
+			s.handleListStories(w, r)
+		case "getStory":
+			s.handleGetStory(w, r)
+		case "createStory":
+			s.handleCreateStory(w, r)
+		case "updateStory":
+			s.handleUpdateStory(w, r)
+		case "submitStory":
+			s.handleSubmitStory(w, r)
+		case "withdrawStory":
+			s.handleWithdrawStory(w, r)
+		case "deleteStory":
+			s.handleDeleteStory(w, r)
+		case "createStoryDownload":
+			s.handleCreateStoryDownload(w, r)
+		case "listStoryDownloads":
+			s.handleListStoryDownloads(w, r)
+		}
+	case "listAuditQueue", "reviewFiling", "getDailyAudit", "closeDailyAudit", "reopenDailyAudit", "createStoryJoomlaDraft":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		switch name {
+		case "listAuditQueue":
+			s.handleListAuditQueue(w, r)
+		case "reviewFiling":
+			s.handleReviewFiling(w, r)
+		case "getDailyAudit":
+			s.handleGetDailyAudit(w, r)
+		case "closeDailyAudit":
+			s.handleCloseDailyAudit(w, r)
+		case "reopenDailyAudit":
+			s.handleReopenDailyAudit(w, r)
+		case "createStoryJoomlaDraft":
+			s.handleCreateStoryJoomlaDraft(w, r)
+		}
+	case "listLibrary":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		s.handleListLibrary(w, r)
+	case "appealFiling", "listAppeals", "resolveAppeal":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		switch name {
+		case "appealFiling":
+			s.handleAppealFiling(w, r)
+		case "listAppeals":
+			s.handleListAppeals(w, r)
+		case "resolveAppeal":
+			s.handleResolveAppeal(w, r)
+		}
+	case "recordWebStory":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		s.handleRecordWebStory(w, r)
+	case "listPitches", "getPitch", "createPitch", "updatePitch", "pitchAction":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		switch name {
+		case "listPitches":
+			s.handleListPitches(w, r)
+		case "getPitch":
+			s.handleGetPitch(w, r)
+		case "createPitch":
+			s.handleCreatePitch(w, r)
+		case "updatePitch":
+			s.handleUpdatePitch(w, r)
+		case "pitchAction":
+			s.handlePitchAction(w, r)
+		}
+	case "listCompensationPlans", "createCompensationPlan", "updateCompensationPlan",
+		"generateStatements", "listStatements", "listPayoutEstimates", "approveStatement", "markPaid", "myPayout":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		switch name {
+		case "listCompensationPlans":
+			s.handleListCompensationPlans(w, r)
+		case "createCompensationPlan":
+			s.handleCreateCompensationPlan(w, r)
+		case "updateCompensationPlan":
+			s.handleUpdateCompensationPlan(w, r)
+		case "generateStatements":
+			s.handleGenerateStatements(w, r)
+		case "listStatements":
+			s.handleListStatements(w, r)
+		case "listPayoutEstimates":
+			s.handleListPayoutEstimates(w, r)
+		case "approveStatement":
+			s.handleApproveStatement(w, r)
+		case "markPaid":
+			s.handleMarkPaid(w, r)
+		case "myPayout":
+			s.handleMyPayout(w, r)
+		}
+	case "storyUploadInit", "storyUploadPart", "storyUploadComplete", "storyUploadStatus", "getStoryMedia", "deleteStoryMedia":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
+			return
+		}
+		switch name {
+		case "storyUploadInit":
+			s.handleStoryUploadInit(w, r)
+		case "storyUploadPart":
+			s.handleStoryUploadPart(w, r)
+		case "storyUploadComplete":
+			s.handleStoryUploadComplete(w, r)
+		case "storyUploadStatus":
+			s.handleStoryUploadStatus(w, r)
+		case "getStoryMedia":
+			s.handleGetStoryMedia(w, r)
+		case "deleteStoryMedia":
+			s.handleDeleteStoryMedia(w, r)
+		}
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "function '" + name + "' not found"})
 	}
@@ -576,7 +745,8 @@ func (s *server) publicFn(name string) bool {
 		"bunnyWebhook",
 		"yoIpn",
 		"yoFailure",
-		"momoCallback":
+		"momoCallback",
+		"openwaWebhook":
 		return true
 	}
 	return false
@@ -798,7 +968,7 @@ func (s *server) handleGetUsersPaginated(w http.ResponseWriter, r *http.Request)
 
 	// No search: page via PostgREST (service role).
 	vals := url.Values{}
-	vals.Set("select", "id,name,email,user_name,role,is_admin,is_blocked,is_verified,is_anonymous,profile_image_url,created_at")
+	vals.Set("select", "id,name,email,user_name,role,is_admin,is_blocked,is_verified,is_anonymous,profile_image_url,phone,whatsapp_alerts,whatsapp_opted_out_at,created_at")
 	if hasEmail == "true" {
 		vals.Set("email", "not.is.null")
 	} else if hasEmail == "false" {
@@ -955,23 +1125,48 @@ func (s *server) osSearchArticles(ctx context.Context, q, cat string, limit, off
 
 // osSearchUsers queries OpenSearch saltmedia-users with fuzzy multi-field
 // matching on name/email/user_name.
+// escapeWildcard escapes OpenSearch wildcard metacharacters so user input such
+// as "a*b" is matched literally inside a wildcard query.
+func escapeWildcard(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`).Replace(s)
+}
+
 func (s *server) osSearchUsers(ctx context.Context, q string, limit, offset int) ([]map[string]any, int, error) {
 	var query map[string]any
-	if q == "" {
+	if term := strings.TrimSpace(q); term == "" {
 		query = map[string]any{"match_all": map[string]any{}}
 	} else {
+		// Substring match on name/email (mirrors ilike '%term%', migration 007)
+		// so a full or partial email finds that specific user. Wildcards run on
+		// the keyword subfields (exact-value matching); the multi_match keeps
+		// multi-word name search working. operator:and prevents the tokenized
+		// email ("gmail","com") from OR-flooding every *@gmail.com user.
+		wild := "*" + escapeWildcard(term) + "*"
 		query = map[string]any{
-			"multi_match": map[string]any{
-				"query":     q,
-				"fields":    []string{"name", "email", "user_name"},
-				"fuzziness": "AUTO",
+			"bool": map[string]any{
+				"should": []any{
+					map[string]any{"wildcard": map[string]any{
+						"email.keyword": map[string]any{"value": wild, "case_insensitive": true},
+					}},
+					map[string]any{"wildcard": map[string]any{
+						"name.keyword": map[string]any{"value": wild, "case_insensitive": true},
+					}},
+					map[string]any{"multi_match": map[string]any{
+						"query":     term,
+						"fields":    []string{"name", "user_name"},
+						"operator":  "and",
+						"fuzziness": "AUTO",
+					}},
+				},
+				"minimum_should_match": 1,
 			},
 		}
 	}
 	body, _ := json.Marshal(map[string]any{
-		"query": query,
-		"from":  offset,
-		"size":  limit,
+		"query":            query,
+		"from":             offset,
+		"size":             limit,
+		"track_total_hits": true,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.osURL+"/saltmedia-users/_search", bytes.NewReader(body))
 	if err != nil {

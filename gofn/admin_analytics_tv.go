@@ -25,29 +25,29 @@ type durationBucket struct {
 // to the TV EPG schedule, plus exact VOD totals and clean watch/listen session
 // duration distributions for the same date window.
 type varnishTvSummary struct {
-	HasData                 bool
-	Shows                   []map[string]any
-	StationStats            map[string]*tvStationAgg
-	TotalViews              int64
-	TotalWatchSeconds       int64
-	EstimatedUsers          int64
-	HourlyViews             [24]int64
-	HourlyTvAvg             [24]int64
-	HourlyTvPeak            [24]int64
-	HourlyRadioAvg          [24]int64
-	HourlyRadioPeak         [24]int64
-	VodViews                int64
-	VodUsers                int64
-	VodWatchSeconds         int64
-	WatchSessions           int64
-	AverageWatchSeconds     int64
-	WatchDistribution       []durationBucket
-	TotalListenSeconds      int64
-	ListenSessions          int64
-	ListenUsers             int64
-	AverageListenSeconds    int64
-	ListenDistribution      []durationBucket
-	CompletionRates         []map[string]any
+	HasData              bool
+	Shows                []map[string]any
+	StationStats         map[string]*tvStationAgg
+	TotalViews           int64
+	TotalWatchSeconds    int64
+	EstimatedUsers       int64
+	HourlyViews          [24]int64
+	HourlyTvAvg          [24]int64
+	HourlyTvPeak         [24]int64
+	HourlyRadioAvg       [24]int64
+	HourlyRadioPeak      [24]int64
+	VodViews             int64
+	VodUsers             int64
+	VodWatchSeconds      int64
+	WatchSessions        int64
+	AverageWatchSeconds  int64
+	WatchDistribution    []durationBucket
+	TotalListenSeconds   int64
+	ListenSessions       int64
+	ListenUsers          int64
+	AverageListenSeconds int64
+	ListenDistribution   []durationBucket
+	CompletionRates      []map[string]any
 }
 
 type varnishTvCacheEntry struct {

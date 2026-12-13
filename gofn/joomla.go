@@ -285,6 +285,13 @@ func (s *server) handleCreateJoomlaArticle(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, status, jsonOrError(body, status))
 		return
 	}
+	if toFloat(payload["state"]) == 1 {
+		if articleID := joomlaArticleID(body); articleID != "" {
+			recCtx, recCancel := context.WithTimeout(r.Context(), 15*time.Second)
+			s.recordWebStory(recCtx, r, articleID, payload)
+			recCancel()
+		}
+	}
 	writeRawJSON(w, http.StatusCreated, body)
 }
 
@@ -315,6 +322,11 @@ func (s *server) handleUpdateJoomlaArticle(w http.ResponseWriter, r *http.Reques
 	if status >= 300 {
 		writeJSON(w, status, jsonOrError(body, status))
 		return
+	}
+	if toFloat(payload["state"]) == 1 {
+		recCtx, recCancel := context.WithTimeout(r.Context(), 15*time.Second)
+		s.recordWebStory(recCtx, r, id, payload)
+		recCancel()
 	}
 	writeRawJSON(w, status, body)
 }

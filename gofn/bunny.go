@@ -139,12 +139,12 @@ func bunnyAssignVideoCollection(ctx context.Context, client *http.Client, videoI
 
 // bunnyVideo mirrors the subset of the Bunny video object we need.
 type bunnyVideo struct {
-	GUID             string  `json:"guid"`
-	Title            string  `json:"title"`
-	Length           float64 `json:"length"`
-	Status           int     `json:"status"`
-	ThumbnailFileName string `json:"thumbnailFileName"`
-	Hostname         string  `json:"hostname"`
+	GUID              string  `json:"guid"`
+	Title             string  `json:"title"`
+	Length            float64 `json:"length"`
+	Status            int     `json:"status"`
+	ThumbnailFileName string  `json:"thumbnailFileName"`
+	Hostname          string  `json:"hostname"`
 }
 
 // fetchBunnyVideo fetches Bunny video metadata immediately. If the video is still
@@ -308,4 +308,3 @@ func (s *server) handleBunnyWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 }
-

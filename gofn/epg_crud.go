@@ -152,22 +152,22 @@ func (s *server) handleAddEPGProgram(w http.ResponseWriter, r *http.Request) {
 	}
 
 	row := map[string]any{
-		"station_id":     stationID,
-		"program_name":   body.Program.ProgramName,
-		"presenter":      nilOrJSON(body.Program.Presenter),
-		"genre":          nilOrJSON(body.Program.Genre),
-		"details":        nilOrJSON(body.Program.Details),
-		"language":       nilOrJSON(body.Program.Language),
-		"start_time":     body.Program.StartTime,
-		"end_time":       body.Program.EndTime,
-		"days":           nilOrJSON(body.Program.Days),
-		"type":           nilOrJSON(body.Program.Type),
-		"image":          nilOrJSON(body.Program.Image),
-		"thumbnail":      nilOrJSON(body.Program.Thumbnail),
+		"station_id":      stationID,
+		"program_name":    body.Program.ProgramName,
+		"presenter":       nilOrJSON(body.Program.Presenter),
+		"genre":           nilOrJSON(body.Program.Genre),
+		"details":         nilOrJSON(body.Program.Details),
+		"language":        nilOrJSON(body.Program.Language),
+		"start_time":      body.Program.StartTime,
+		"end_time":        body.Program.EndTime,
+		"days":            nilOrJSON(body.Program.Days),
+		"type":            nilOrJSON(body.Program.Type),
+		"image":           nilOrJSON(body.Program.Image),
+		"thumbnail":       nilOrJSON(body.Program.Thumbnail),
 		"target_audience": nilOrJSON(body.Program.TargetAudence),
-		"tv_program_id":  nilOrJSON(body.Program.TvProgramID),
-		"delete_chat":    nilOrJSON(body.Program.DeleteChat),
-		"updated_at":     time.Now().UTC().Format(time.RFC3339),
+		"tv_program_id":   nilOrJSON(body.Program.TvProgramID),
+		"delete_chat":     nilOrJSON(body.Program.DeleteChat),
+		"updated_at":      time.Now().UTC().Format(time.RFC3339),
 	}
 
 	if err := s.restPostRow(ctx, "epg_programs", row); err != nil {
@@ -177,8 +177,8 @@ func (s *server) handleAddEPGProgram(w http.ResponseWriter, r *http.Request) {
 	s.clearEPGCache()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true,
-		"message": "Program added successfully",
+		"success":   true,
+		"message":   "Program added successfully",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -204,11 +204,11 @@ func (s *server) resolveTVStation(ctx context.Context, name string) string {
 // days, startTime, tvProgramId, updates: {...} }.
 func (s *server) handleUpdateEPGProgram(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		StationName string `json:"stationName"`
-		ProgramName string `json:"programName"`
-		Days        string `json:"days"`
-		StartTime   string `json:"startTime"`
-		TvProgramID string `json:"tvProgramId"`
+		StationName string         `json:"stationName"`
+		ProgramName string         `json:"programName"`
+		Days        string         `json:"days"`
+		StartTime   string         `json:"startTime"`
+		TvProgramID string         `json:"tvProgramId"`
 		Updates     map[string]any `json:"updates"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil {
@@ -273,8 +273,8 @@ func (s *server) handleUpdateEPGProgram(w http.ResponseWriter, r *http.Request) 
 	s.clearEPGCache()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true,
-		"message": "Program updated successfully",
+		"success":   true,
+		"message":   "Program updated successfully",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -320,8 +320,8 @@ func (s *server) handleDeleteEPGProgram(w http.ResponseWriter, r *http.Request) 
 	s.clearEPGCache()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true,
-		"message": "Program deleted successfully",
+		"success":   true,
+		"message":   "Program deleted successfully",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	})
 }

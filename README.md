@@ -28,6 +28,8 @@ docs/               SUPABASE_PLAN.md — architecture, runbooks, post-mortems
 
 - `docs/SUPABASE_PLAN.md` — architecture, read-path migration, cross-region failover,
   QNAP outage post-mortem + runbooks, realtime, SFX video delivery (§15).
+- `docs/REPORTER_STORY_PORTAL_PLAN.md` — reporter story submissions, daily editorial
+  audit + lock, configurable weights, monthly payout statements (QNAP media, Timescale analytics).
 
 ## Quick commands
 
@@ -261,12 +263,14 @@ The BFF calls the first two service-only routes; the admin dashboard calls
   → Timescale `payments` with `provider = MTNUG_MOMO`. No Directus.
 - **Callback/IPN:** the mesh sends `X-Callback-Url` =
   `MOMO_CALLBACK_URL?reference=<ref>` and exposes public
-  `POST /api/v1/momoCallback`. **The active callback is the mesh URL.** The
-  existing Directus flow URL is commented out for the legacy/cutover path.
-  New-app MoMo no longer creates Directus rows; old-app MoMo still uses the
-  Directus flow. The MTN dashboard default callback can remain the CMS URL
-  until cutover because the per-request mesh callback overrides it — switching
-  the dashboard default is a config change, no app update.
+  `POST /api/v1/momoCallback`. MTN validates the callback **host** against the
+  dashboard value, so keep `MOMO_CALLBACK_URL` on the CMS host used by the legacy
+  Directus flow:
+  `https://cms.salttelevision.com/api/v1/momoCallback`.
+  NPM (proxy host id 2) proxies that exact path to
+  `https://edge.solofx.net/api/v1/momoCallback`; the MTN dashboard and the old
+  app's Directus callback stay unchanged. New-app MoMo does not create Directus
+  rows; old-app MoMo still uses the Directus flow.
 - **Old app:** Firebase `proxyMomoPayment` → Directus flow is unchanged; old-app
   MoMo records stay in Directus (no Timescale sync, by decision). They are also
   not included in the Timescale dashboard or receipt poller. Keep the Directus

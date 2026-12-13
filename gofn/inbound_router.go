@@ -17,11 +17,11 @@ import (
 
 // channelRoute is a row from channel_routing (inbound number -> station).
 type channelRoute struct {
-	Channel          string `json:"channel"`
-	InboundNumber    string `json:"inbound_number"`
-	StationID        string `json:"station_id"`
-	Kind             string `json:"kind"`
-	WAPhoneNumberID  string `json:"wa_phone_number_id"`
+	Channel         string `json:"channel"`
+	InboundNumber   string `json:"inbound_number"`
+	StationID       string `json:"station_id"`
+	Kind            string `json:"kind"`
+	WAPhoneNumberID string `json:"wa_phone_number_id"`
 }
 
 // resolveChannelRoute looks up which station/kind an inbound number belongs to.

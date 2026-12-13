@@ -9,6 +9,9 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -87,6 +90,25 @@ func (s *server) firestoreSetUser(ctx context.Context, token, projectID, uid str
 	return nil
 }
 
+func (s *server) whatsAppUserPhone(ctx context.Context, uid string) string {
+	if strings.TrimSpace(uid) == "" {
+		return ""
+	}
+	body, _, err := s.doRest(ctx, "users", url.Values{
+		"select": {"phone"},
+		"id":     {"eq." + uid},
+		"limit":  {"1"},
+	})
+	if err != nil {
+		return ""
+	}
+	var rows []map[string]any
+	if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(toStr(rows[0]["phone"]))
+}
+
 func (s *server) firestoreDeleteUser(ctx context.Context, token, projectID, uid string) error {
 	u := "https://firestore.googleapis.com/v1/projects/" + url.PathEscape(projectID) +
 		"/databases/(default)/documents/users/" + url.PathEscape(uid)
@@ -127,9 +149,11 @@ func firestoreValue(v any) map[string]any {
 // claim, upserts Supabase users and mirrors Firestore.
 func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		Role     string `json:"role"`
+		Email          string `json:"email"`
+		Password       string `json:"password"`
+		Role           string `json:"role"`
+		Phone          string `json:"phone"`
+		WhatsAppAlerts *bool  `json:"whatsappAlerts"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body: " + err.Error()})
@@ -139,7 +163,7 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "email, password, and role are required"})
 		return
 	}
-	if body.Role != "admin" && body.Role != "moderator" && body.Role != "editor" && body.Role != "viewer" {
+	if body.Role != "admin" && body.Role != "moderator" && body.Role != "editor" && body.Role != "reporter" && body.Role != "accounts" && body.Role != "viewer" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid role"})
 		return
 	}
@@ -172,9 +196,32 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[createUser] set claims failed: %v", err)
 	}
 
-	_ = s.upsertSupabaseUserRow(ctx, uid, map[string]any{
+	userRow := map[string]any{
 		"email": body.Email, "role": body.Role, "is_admin": body.Role == "admin",
-	})
+	}
+	if phone, ok := normalizeWhatsAppPhone(body.Phone); ok {
+		userRow["phone"] = phone
+	} else if strings.TrimSpace(body.Phone) != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid phone number"})
+		return
+	}
+	if body.WhatsAppAlerts != nil {
+		userRow["whatsapp_alerts"] = *body.WhatsAppAlerts
+		if *body.WhatsAppAlerts {
+			userRow["whatsapp_opted_out_at"] = nil
+		}
+	}
+	_ = s.upsertSupabaseUserRow(ctx, uid, userRow)
+	if body.WhatsAppAlerts != nil && *body.WhatsAppAlerts {
+		if phone, ok := normalizeWhatsAppPhone(body.Phone); ok {
+			s.queueWhatsAppContactCard("staff", uid, phone)
+		}
+	}
+	if body.Role == "reporter" {
+		if err := s.ensureReporterRow(ctx, uid, body.Email, body.Role); err != nil {
+			log.Printf("[createUser] reporter profile failed: %v", err)
+		}
+	}
 	if err := s.firestoreSetUser(ctx, token, projectID, uid, map[string]any{
 		"email": body.Email, "role": body.Role, "isAdmin": body.Role == "admin",
 		"uid": uid, "createdAt": time.Now().UTC(),
@@ -188,8 +235,10 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 // handleUpdateUserRole mirrors updateUserRole.
 func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		UserID  string `json:"userId"`
-		NewRole string `json:"newRole"`
+		UserID         string  `json:"userId"`
+		NewRole        string  `json:"newRole"`
+		Phone          *string `json:"phone"`
+		WhatsAppAlerts *bool   `json:"whatsappAlerts"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
@@ -199,7 +248,7 @@ func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "userId and newRole are required"})
 		return
 	}
-	if body.NewRole != "admin" && body.NewRole != "moderator" && body.NewRole != "editor" && body.NewRole != "viewer" {
+	if body.NewRole != "admin" && body.NewRole != "moderator" && body.NewRole != "editor" && body.NewRole != "reporter" && body.NewRole != "accounts" && body.NewRole != "viewer" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid role"})
 		return
 	}
@@ -220,8 +269,45 @@ func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.restPatch(ctx, "users", "id=eq."+url.QueryEscape(body.UserID),
-		map[string]any{"role": body.NewRole, "is_admin": body.NewRole == "admin", "updated_at": time.Now().UTC().Format(time.RFC3339)})
+	patch := map[string]any{
+		"role": body.NewRole, "is_admin": body.NewRole == "admin",
+		"updated_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	if body.Phone != nil {
+		if phone, ok := normalizeWhatsAppPhone(*body.Phone); ok {
+			patch["phone"] = phone
+		} else if strings.TrimSpace(*body.Phone) == "" {
+			patch["phone"] = nil
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid phone number"})
+			return
+		}
+	}
+	if body.WhatsAppAlerts != nil {
+		patch["whatsapp_alerts"] = *body.WhatsAppAlerts
+		if *body.WhatsAppAlerts {
+			patch["whatsapp_opted_out_at"] = nil
+		}
+	}
+	if err := s.restPatch(ctx, "users", "id=eq."+url.QueryEscape(body.UserID), patch); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	s.syncUserToIndexBestEffort(body.UserID)
+	if body.WhatsAppAlerts != nil && *body.WhatsAppAlerts {
+		phone := ""
+		if body.Phone != nil {
+			phone = *body.Phone
+		} else {
+			phone = s.whatsAppUserPhone(ctx, body.UserID)
+		}
+		s.queueWhatsAppContactCard("staff", body.UserID, phone)
+	}
+	if body.NewRole == "reporter" {
+		if err := s.ensureReporterRow(ctx, body.UserID, "", body.NewRole); err != nil {
+			log.Printf("[updateUserRole] reporter profile failed: %v", err)
+		}
+	}
 	if err := s.firestoreSetUser(ctx, token, projectID, body.UserID, map[string]any{
 		"role": body.NewRole, "isAdmin": body.NewRole == "admin", "updatedAt": time.Now().UTC(),
 	}); err != nil {
@@ -293,11 +379,11 @@ func (s *server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.firebaseAuthRPC(ctx, token, projectID, "/accounts:delete", map[string]any{"localId": uid})
 		_ = s.restDelete(ctx, "users", "id=eq."+url.QueryEscape(uid))
 		_ = s.firestoreDeleteUser(ctx, token, projectID, uid)
+		s.syncUserDeleteBestEffort(uid)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "User deleted"})
 }
-
 
 // upsertSupabaseUserRow inserts or patches a Supabase users row by id.
 func (s *server) upsertSupabaseUserRow(ctx context.Context, uid string, data map[string]any) error {
@@ -309,12 +395,352 @@ func (s *server) upsertSupabaseUserRow(ctx context.Context, uid string, data map
 		ID string `json:"id"`
 	}
 	if json.Unmarshal(raw, &existing) == nil && len(existing) > 0 {
-		return s.restPatch(ctx, "users", "id=eq."+url.QueryEscape(uid), data)
+		if err := s.restPatch(ctx, "users", "id=eq."+url.QueryEscape(uid), data); err != nil {
+			return err
+		}
+		s.syncUserToIndexBestEffort(uid)
+		return nil
 	}
 	row := map[string]any{"id": uid}
 	for k, v := range data {
 		row[k] = v
 	}
 	row["created_at"] = time.Now().UTC().Format(time.RFC3339)
-	return s.restPostRow(ctx, "users", row)
+	row["updated_at"] = row["created_at"]
+	if err := s.restPostRow(ctx, "users", row); err != nil {
+		return err
+	}
+	s.syncUserToIndexBestEffort(uid)
+	return nil
+}
+
+// ──────────────── INCREMENTAL SEARCH INDEX SYNC ────────────────
+// The full indexer rebuilds saltmedia-users every 10 minutes. These helpers push
+// a single user doc to OpenSearch right after an admin write so the change is
+// searchable in ~1s instead of waiting for the next full rebuild. Best-effort:
+// failures are logged and never block the write (the rebuild reconciles anyway).
+
+const (
+	osUsersIndex    = "saltmedia-users"
+	userIndexFields = "id,name,email,user_name,profile_image_url,role,is_admin,is_blocked,is_verified,is_anonymous,created_at,updated_at"
+)
+
+func (s *server) syncUserToIndexBestEffort(uid string) {
+	if s.osClient == nil || strings.TrimSpace(uid) == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.osUpsertUser(ctx, uid); err != nil {
+			log.Printf("[os-sync] user %s upsert failed: %v", uid, err)
+		}
+	}()
+}
+
+func (s *server) syncUserDeleteBestEffort(uid string) {
+	if s.osClient == nil || strings.TrimSpace(uid) == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.osDeleteUser(ctx, uid); err != nil {
+			log.Printf("[os-sync] user %s delete failed: %v", uid, err)
+		}
+	}()
+}
+
+// osUpsertUser reads the current row from the master and indexes it by id.
+func (s *server) osUpsertUser(ctx context.Context, uid string) error {
+	body, _, err := s.doRest(ctx, "users", url.Values{
+		"select": {userIndexFields},
+		"id":     {"eq." + url.QueryEscape(uid)},
+		"limit":  {"1"},
+	})
+	if err != nil {
+		return err
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		// Row was removed; make sure a stale doc isn't left in the index.
+		return s.osDeleteUser(ctx, uid)
+	}
+	payload, _ := json.Marshal(rows[0])
+	u := fmt.Sprintf("%s/%s/_doc/%s", s.osURL, osUsersIndex, url.PathEscape(uid))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.SetBasicAuth(s.osUser, s.osPass)
+	resp, err := s.osClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return fmt.Errorf("os index %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func (s *server) osDeleteUser(ctx context.Context, uid string) error {
+	if s.osClient == nil {
+		return nil
+	}
+	u := fmt.Sprintf("%s/%s/_doc/%s", s.osURL, osUsersIndex, url.PathEscape(uid))
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(s.osUser, s.osPass)
+	resp, err := s.osClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode != 404 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return fmt.Errorf("os delete %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// startUserIndexPoller keeps saltmedia-users fresh for writes that bypass this
+// service (mobile app profile mirror / signups write straight to Supabase via
+// PostgREST). It polls the master for rows whose updated_at advanced past a
+// watermark and bulk-upserts them. The 10-minute full rebuild stays as the
+// reconciliation/delete backstop. Interval via USER_INDEX_POLL_SECONDS.
+func (s *server) startUserIndexPoller(ctx context.Context) {
+	if s.osClient == nil {
+		return
+	}
+	interval := 20 * time.Second
+	if n, err := strconv.Atoi(os.Getenv("USER_INDEX_POLL_SECONDS")); err == nil && n >= 5 {
+		interval = time.Duration(n) * time.Second
+	}
+	// Start slightly in the past so writes during a restart aren't missed.
+	watermark := time.Now().UTC().Add(-10 * time.Minute)
+	delWatermark := time.Now().UTC().Add(-15 * time.Minute)
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if wm, n, err := s.pollUsersSince(ctx, watermark); err != nil {
+					log.Printf("[user-index-poll] upsert: %v", err)
+				} else {
+					if wm.After(watermark) {
+						watermark = wm
+					}
+					if n > 0 {
+						log.Printf("[user-index-poll] indexed %d changed user(s)", n)
+					}
+				}
+				if dwm, n, err := s.pollUserDeletions(ctx, delWatermark); err != nil {
+					log.Printf("[user-index-poll] delete: %v", err)
+				} else {
+					if dwm.After(delWatermark) {
+						delWatermark = dwm
+					}
+					if n > 0 {
+						log.Printf("[user-index-poll] removed %d deleted user(s)", n)
+					}
+				}
+			}
+		}
+	}()
+}
+
+// pollUsersSince fetches (a few pages of) users changed since `since`, bulk
+// upserts them into OpenSearch, and returns the newest timestamp + total rows.
+// A 60s overlap makes it resilient to equal-timestamp page boundaries and
+// client clock skew (re-indexing a doc by id is idempotent).
+func (s *server) pollUsersSince(ctx context.Context, since time.Time) (time.Time, int, error) {
+	cursor := since
+	total := 0
+	const pageSize = 500
+	overlap := 60 * time.Second
+	for page := 0; page < 5; page++ {
+		queryFrom := cursor.Add(-overlap).UTC().Format(time.RFC3339Nano)
+		body, _, err := s.doRest(ctx, "users", url.Values{
+			"select":     {userIndexFields},
+			"updated_at": {"gt." + queryFrom},
+			"order":      {"updated_at.asc"},
+			"limit":      {strconv.Itoa(pageSize)},
+		})
+		if err != nil {
+			return cursor, total, err
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal(body, &rows); err != nil {
+			return cursor, total, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		if err := s.osBulkIndexUsers(ctx, rows); err != nil {
+			return cursor, total, err
+		}
+		total += len(rows)
+		next := cursor
+		for _, r := range rows {
+			if ts, ok := r["updated_at"].(string); ok {
+				if t, e := time.Parse(time.RFC3339Nano, ts); e == nil && t.After(next) {
+					next = t
+				}
+			}
+		}
+		if !next.After(cursor) || len(rows) < pageSize {
+			if next.After(cursor) {
+				cursor = next
+			}
+			break
+		}
+		cursor = next
+	}
+	// Clamp to now so a client-supplied future timestamp can't stall the cursor.
+	if now := time.Now().UTC(); cursor.After(now) {
+		cursor = now
+	}
+	return cursor, total, nil
+}
+
+func (s *server) osBulkIndexUsers(ctx context.Context, rows []map[string]any) error {
+	if s.osClient == nil || len(rows) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	for _, r := range rows {
+		id := strings.TrimSpace(fmt.Sprint(r["id"]))
+		if id == "" || id == "<nil>" {
+			continue
+		}
+		doc, _ := json.Marshal(r)
+		fmt.Fprintf(&buf, `{"index":{"_index":%q,"_id":%q}}`+"\n", osUsersIndex, id)
+		buf.Write(doc)
+		buf.WriteByte('\n')
+	}
+	if buf.Len() == 0 {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.osURL+"/_bulk", &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-ndjson")
+	req.SetBasicAuth(s.osUser, s.osPass)
+	resp, err := s.osClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return fmt.Errorf("os bulk %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// pollUserDeletions removes docs for users deleted from the master. It reads the
+// user_search_tombstones table (filled by a DB trigger on users DELETE, see
+// migration 043) and bulk-deletes the matching ids from OpenSearch. Needed
+// because app self-deletes hit Supabase directly and never call this service.
+func (s *server) pollUserDeletions(ctx context.Context, since time.Time) (time.Time, int, error) {
+	cursor := since
+	total := 0
+	const pageSize = 500
+	overlap := 60 * time.Second
+	for page := 0; page < 5; page++ {
+		queryFrom := cursor.Add(-overlap).UTC().Format(time.RFC3339Nano)
+		body, _, err := s.doRest(ctx, "user_search_tombstones", url.Values{
+			"select":     {"id,deleted_at"},
+			"deleted_at": {"gt." + queryFrom},
+			"order":      {"deleted_at.asc"},
+			"limit":      {strconv.Itoa(pageSize)},
+		})
+		if err != nil {
+			return cursor, total, err
+		}
+		var rows []struct {
+			ID        string `json:"id"`
+			DeletedAt string `json:"deleted_at"`
+		}
+		if err := json.Unmarshal(body, &rows); err != nil {
+			return cursor, total, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		ids := make([]string, 0, len(rows))
+		next := cursor
+		for _, r := range rows {
+			if strings.TrimSpace(r.ID) != "" {
+				ids = append(ids, r.ID)
+			}
+			if t, e := time.Parse(time.RFC3339Nano, r.DeletedAt); e == nil && t.After(next) {
+				next = t
+			}
+		}
+		if err := s.osBulkDeleteUsers(ctx, ids); err != nil {
+			return cursor, total, err
+		}
+		total += len(ids)
+		if !next.After(cursor) || len(rows) < pageSize {
+			if next.After(cursor) {
+				cursor = next
+			}
+			break
+		}
+		cursor = next
+	}
+	if now := time.Now().UTC(); cursor.After(now) {
+		cursor = now
+	}
+	// Prune tombstones we'll never need again (kept 1h; poll window is 15m).
+	_ = s.restDelete(ctx, "user_search_tombstones",
+		"deleted_at=lt."+url.QueryEscape(time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)))
+	return cursor, total, nil
+}
+
+func (s *server) osBulkDeleteUsers(ctx context.Context, ids []string) error {
+	if s.osClient == nil || len(ids) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		fmt.Fprintf(&buf, `{"delete":{"_index":%q,"_id":%q}}`+"\n", osUsersIndex, id)
+	}
+	if buf.Len() == 0 {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.osURL+"/_bulk", &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-ndjson")
+	req.SetBasicAuth(s.osUser, s.osPass)
+	resp, err := s.osClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return fmt.Errorf("os bulk delete %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
 }

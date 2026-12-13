@@ -21,6 +21,7 @@ import (
 )
 
 const newsImageBucketPath = "epg-images"
+
 // newsImageMaxWidth is the target width for web-optimized article images.
 const newsImageMaxWidth = 1280
 

@@ -220,10 +220,10 @@ func breakdown(rep *ga4Report, nameKey string, dim string) []any {
 
 	// Merge empty / "(not set)" browser values into a clear "Native App" label
 	type aggRow struct {
-		label      string
-		users      int
-		sessions   int
-		durWeight  float64
+		label       string
+		users       int
+		sessions    int
+		durWeight   float64
 		durSessions int
 	}
 	mergedMap := map[string]*aggRow{}

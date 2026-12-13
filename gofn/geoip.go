@@ -198,18 +198,18 @@ func (s *GeoIPService) Lookup(ipStr string) GeoInfo {
 	ipStr = sanitizeIP(ipStr)
 	if ipStr == "" || ipStr == "-" || ipStr == "127.0.0.1" || ipStr == "::1" || strings.HasPrefix(ipStr, "172.") || strings.HasPrefix(ipStr, "10.") || strings.HasPrefix(ipStr, "192.168.") {
 		return GeoInfo{
-			Query:         ipStr,
-			Status:        "success",
-			CountryCode:   "UG",
-			CountryName:   "Uganda",
-			City:          "Kampala",
-			Region:        "C",
-			RegionName:    "Central Region",
-			Lat:           0.31628,
-			Lon:           32.58219,
-			Timezone:      "Africa/Kampala",
-			ISP:           "Local Network",
-			IsDatacenter:  false,
+			Query:        ipStr,
+			Status:       "success",
+			CountryCode:  "UG",
+			CountryName:  "Uganda",
+			City:         "Kampala",
+			Region:       "C",
+			RegionName:   "Central Region",
+			Lat:          0.31628,
+			Lon:          32.58219,
+			Timezone:     "Africa/Kampala",
+			ISP:          "Local Network",
+			IsDatacenter: false,
 		}
 	}
 

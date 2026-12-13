@@ -74,7 +74,9 @@ var indices = []indexDef{
 	{index: "epg_programs", table: "epg_programs", selects: "id,station_id,program_name,presenter,genre,details,language,start_time,end_time,days,type,image,thumbnail"},
 	{index: "events", table: "events", selects: "*"},
 	{index: "ads", table: "ads", selects: "*"},
-	{index: "users", table: "users", selects: "id,name,email,user_name,profile_image_url,role,is_admin,is_blocked,is_verified,is_anonymous,created_at,updated_at", filter: "name=not.is.null"},
+	// Include email-only accounts (name null, email set) so admins can find
+	// them by email; anonymous users have neither name nor email and are skipped.
+	{index: "users", table: "users", selects: "id,name,email,user_name,profile_image_url,role,is_admin,is_blocked,is_verified,is_anonymous,created_at,updated_at", filter: "or=(name.not.is.null,email.not.is.null)"},
 	{index: "episodes", table: "episodes", selects: "id,season_id,show_id,title,description,duration,thumbnail,date_uploaded,published", filter: "published=eq.true"},
 	{index: "bible_verses", table: "bible_verses", selects: "id,version,book,book_display,chapter,verse,text"},
 }
@@ -381,7 +383,7 @@ func (ix *indexer) rebuildIndex(ctx context.Context, index string, rows []json.R
 	// 404 = fine (no index yet). Other errors logged but we continue to create.
 
 	// Create index (idempotent).
-	mapping := fmt.Sprintf(`{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"title":{"type":"text"},"program_name":{"type":"text"},"presenter":{"type":"text"},"details":{"type":"text"},"description":{"type":"text"},"genre":{"type":"keyword"},"type":{"type":"keyword"},"station_id":{"type":"keyword"},"published":{"type":"boolean"},"name":{"type":"text"},"email":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}},"user_name":{"type":"text"},"role":{"type":"keyword"},"is_admin":{"type":"boolean"},"is_blocked":{"type":"boolean"},"body":{"type":"text"},"category":{"type":"keyword"},"featured":{"type":"boolean"},"created_by":{"type":"keyword"},"created_by_alias":{"type":"text"},"show_id":{"type":"keyword"},"season_id":{"type":"keyword"},"duration":{"type":"integer"},"thumbnail":{"type":"keyword"},"date_uploaded":{"type":"date"},"version":{"type":"keyword"},"book":{"type":"keyword"},"book_display":{"type":"text"},"chapter":{"type":"integer"},"verse":{"type":"integer"},"text":{"type":"text"}}}}`)
+	mapping := fmt.Sprintf(`{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"title":{"type":"text"},"program_name":{"type":"text"},"presenter":{"type":"text"},"details":{"type":"text"},"description":{"type":"text"},"genre":{"type":"keyword"},"type":{"type":"keyword"},"station_id":{"type":"keyword"},"published":{"type":"boolean"},"name":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}},"email":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}},"user_name":{"type":"text"},"role":{"type":"keyword"},"is_admin":{"type":"boolean"},"is_blocked":{"type":"boolean"},"body":{"type":"text"},"category":{"type":"keyword"},"featured":{"type":"boolean"},"created_by":{"type":"keyword"},"created_by_alias":{"type":"text"},"show_id":{"type":"keyword"},"season_id":{"type":"keyword"},"duration":{"type":"integer"},"thumbnail":{"type":"keyword"},"date_uploaded":{"type":"date"},"version":{"type":"keyword"},"book":{"type":"keyword"},"book_display":{"type":"text"},"chapter":{"type":"integer"},"verse":{"type":"integer"},"text":{"type":"text"}}}}`)
 	creq, _ := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/%s", ix.osURL, index), bytes.NewBufferString(mapping))
 	creq.Header.Set("Content-Type", "application/json")
 	ix.setAuth(creq)

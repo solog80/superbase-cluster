@@ -202,7 +202,7 @@ var emailLayout = template.Must(template.New("email-layout").Parse(`<!DOCTYPE ht
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;background-color:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e5e7eb;">
 <tr>
 <td style="background-color:#a40000;padding:20px 26px;">
-<img src="https://saltmedia.ug/images/Salt%20Logos/Salt-Media-Logo-Blue.png" alt="Salt Media" height="40" style="display:block;border:0;max-width:100%;height:40px;">
+<img src="https://admin.saltmedia.ug/SALT-MEDIA-Logo.png" alt="Salt Media" height="40" style="display:block;border:0;max-width:100%;height:40px;">
 </td>
 </tr>
 <tr>

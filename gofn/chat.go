@@ -393,7 +393,7 @@ func (p epgProgramRow) keepsChat() bool {
 // upsertChatRoom inserts or updates a room row by id.
 func (s *server) upsertChatRoom(ctx context.Context, r chatRoomRow) error {
 	row := map[string]any{
-		"id":              r.ID, "kind": r.Kind, "is_active": r.IsActive,
+		"id": r.ID, "kind": r.Kind, "is_active": r.IsActive,
 		"program_name":    r.ProgramName,
 		"last_cleaned_at": r.LastCleanedAt,
 		"created_at":      time.Now().UTC().Format(time.RFC3339),
@@ -687,7 +687,7 @@ func (s *server) sendChatNotifications(ctx context.Context, roomID, messageID, s
 			data := map[string]string{
 				"type": ntypeOut, "programId": roomID, "messageId": messageID,
 				"senderId": senderID, "senderName": senderName,
-				"link": fmt.Sprintf("saltmedia://chat/%s", roomID),
+				"link":         fmt.Sprintf("saltmedia://chat/%s", roomID),
 				"click_action": "FLUTTER_NOTIFICATION_CLICK",
 			}
 			if err := s.fcmSend(ctx, tok, title, body, "", data); err != nil {

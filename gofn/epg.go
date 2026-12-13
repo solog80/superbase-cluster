@@ -19,15 +19,15 @@ type epgCacheEntry struct {
 
 // epgStations / epgPrograms mirror the PostgREST rows from the Supabase primary.
 type epgStation struct {
-	ID            string  `json:"id"`
-	LineupType    string  `json:"lineup_type"`
-	StationURL    *string `json:"station_url"`
-	IsLive        bool    `json:"is_live"`
-	IsVisible     bool    `json:"is_visible"`
-	IsPayPerView  bool    `json:"is_pay_per_view"`
-	Price         *float64 `json:"price"`
-	Currency      *string `json:"currency"`
-	EnableChat    bool    `json:"enable_chat"`
+	ID           string   `json:"id"`
+	LineupType   string   `json:"lineup_type"`
+	StationURL   *string  `json:"station_url"`
+	IsLive       bool     `json:"is_live"`
+	IsVisible    bool     `json:"is_visible"`
+	IsPayPerView bool     `json:"is_pay_per_view"`
+	Price        *float64 `json:"price"`
+	Currency     *string  `json:"currency"`
+	EnableChat   bool     `json:"enable_chat"`
 }
 
 type epgProgram struct {
@@ -451,8 +451,8 @@ func (s *server) clearEPGCache() []string {
 func (s *server) handleInvalidateEPGCache(w http.ResponseWriter, r *http.Request) {
 	keys := s.clearEPGCache()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":    true,
-		"message":    fmt.Sprintf("Invalidated %d EPG cache keys", len(keys)),
+		"success":     true,
+		"message":     fmt.Sprintf("Invalidated %d EPG cache keys", len(keys)),
 		"keysCleared": keys,
 	})
 }

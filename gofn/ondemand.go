@@ -21,45 +21,45 @@ type ondemandCacheEntry struct {
 
 // odShow / odSeason / odEpisode mirror the PostgREST rows.
 type odShow struct {
-	ID           string  `json:"id"`
-	Title        string  `json:"title"`
-	Type         *string `json:"type"`
-	Description  *string `json:"description"`
-	Thumbnail    *string `json:"thumbnail"`
+	ID            string  `json:"id"`
+	Title         string  `json:"title"`
+	Type          *string `json:"type"`
+	Description   *string `json:"description"`
+	Thumbnail     *string `json:"thumbnail"`
 	PosterURL16x9 *string `json:"poster_url_16x9"`
-	PosterURL2x3 *string `json:"poster_url_2x3"`
-	SeasonCount  int     `json:"season_count"`
-	Published    bool    `json:"published"`
-	CreatedAt    *string `json:"created_at"`
-	BunnyGUID    *string `json:"bunny_guid"`
+	PosterURL2x3  *string `json:"poster_url_2x3"`
+	SeasonCount   int     `json:"season_count"`
+	Published     bool    `json:"published"`
+	CreatedAt     *string `json:"created_at"`
+	BunnyGUID     *string `json:"bunny_guid"`
 }
 
 type odSeason struct {
-	ID           string `json:"id"`
-	ShowID       string `json:"show_id"`
-	Title        string `json:"title"`
-	Ord          int    `json:"ord"`
-	EpisodeCount int    `json:"episode_count"`
-	Published    bool   `json:"published"`
+	ID           string  `json:"id"`
+	ShowID       string  `json:"show_id"`
+	Title        string  `json:"title"`
+	Ord          int     `json:"ord"`
+	EpisodeCount int     `json:"episode_count"`
+	Published    bool    `json:"published"`
 	CreatedAt    *string `json:"created_at"`
 }
 
 type odEpisode struct {
-	ID          string  `json:"id"`
-	SeasonID    string  `json:"season_id"`
-	ShowID      string  `json:"show_id"`
-	Title       string  `json:"title"`
-	Description *string `json:"description"`
-	Duration    int     `json:"duration"`
-	Thumbnail   *string `json:"thumbnail"`
-	VideoURL    *string `json:"video_url"`
+	ID           string  `json:"id"`
+	SeasonID     string  `json:"season_id"`
+	ShowID       string  `json:"show_id"`
+	Title        string  `json:"title"`
+	Description  *string `json:"description"`
+	Duration     int     `json:"duration"`
+	Thumbnail    *string `json:"thumbnail"`
+	VideoURL     *string `json:"video_url"`
 	DateUploaded *string `json:"date_uploaded"`
-	AirDate     *string `json:"air_date"`
-	Published   bool    `json:"published"`
-	Processing  bool    `json:"processing"`
-	SfxJobName  *string `json:"sfx_job_name"`
-	Server      *string `json:"server"`
-	BunnyGUID   *string `json:"bunny_guid"`
+	AirDate      *string `json:"air_date"`
+	Published    bool    `json:"published"`
+	Processing   bool    `json:"processing"`
+	SfxJobName   *string `json:"sfx_job_name"`
+	Server       *string `json:"server"`
+	BunnyGUID    *string `json:"bunny_guid"`
 }
 
 func (s *server) fetchOnDemand(ctx context.Context) ([]odShow, []odSeason, []odEpisode, error) {
@@ -103,19 +103,19 @@ func (s *server) fetchOnDemand(ctx context.Context) ([]odShow, []odSeason, []odE
 // Firestore-compatible keys). Fields mirror the Firestore episode doc.
 func episodeJSON(e odEpisode) map[string]any {
 	return map[string]any{
-		"id":          e.ID,
-		"title":       e.Title,
-		"description": orEmpty(e.Description),
-		"duration":    e.Duration,
-		"thumbnail":   orEmpty(e.Thumbnail),
-		"videoUrl":    orEmpty(e.VideoURL),
+		"id":           e.ID,
+		"title":        e.Title,
+		"description":  orEmpty(e.Description),
+		"duration":     e.Duration,
+		"thumbnail":    orEmpty(e.Thumbnail),
+		"videoUrl":     orEmpty(e.VideoURL),
 		"dateUploaded": orNilTS(e.DateUploaded),
-		"airDate":     orNilTS(e.AirDate),
-		"published":   e.Published,
-		"processing":  e.Processing,
-		"sfxJobName":  orEmpty(e.SfxJobName),
-		"server":      orEmpty(e.Server),
-		"bunnyGuid":   orEmpty(e.BunnyGUID),
+		"airDate":      orNilTS(e.AirDate),
+		"published":    e.Published,
+		"processing":   e.Processing,
+		"sfxJobName":   orEmpty(e.SfxJobName),
+		"server":       orEmpty(e.Server),
+		"bunnyGuid":    orEmpty(e.BunnyGUID),
 	}
 }
 
@@ -152,18 +152,18 @@ func showJSON(sh odShow, seasons []odSeason, episodes []odEpisode) map[string]an
 		seasonList = append(seasonList, seasonJSON(se, eps, false))
 	}
 	return map[string]any{
-		"id":          sh.ID,
-		"title":       sh.Title,
-		"type":        odNil(sh.Type),
-		"description": orEmpty(sh.Description),
-		"thumbnail":   orEmpty(sh.Thumbnail),
+		"id":            sh.ID,
+		"title":         sh.Title,
+		"type":          odNil(sh.Type),
+		"description":   orEmpty(sh.Description),
+		"thumbnail":     orEmpty(sh.Thumbnail),
 		"posterUrl16x9": orEmpty(sh.PosterURL16x9),
 		"posterUrl2x3":  orEmpty(sh.PosterURL2x3),
-		"seasonCount": sh.SeasonCount,
-		"createdAt":   odNil(sh.CreatedAt),
-		"bunnyGuid":   orEmpty(sh.BunnyGUID),
-		"seasons":     seasonList,
-		"published":   sh.Published,
+		"seasonCount":   sh.SeasonCount,
+		"createdAt":     odNil(sh.CreatedAt),
+		"bunnyGuid":     orEmpty(sh.BunnyGUID),
+		"seasons":       seasonList,
+		"published":     sh.Published,
 	}
 }
 
@@ -221,18 +221,18 @@ func buildOnDemandPayload(shows []odShow, seasons []odSeason, episodes []odEpiso
 		}
 
 		out = append(out, map[string]any{
-			"id":          sh.ID,
-			"title":       sh.Title,
-			"type":        odNil(sh.Type),
-			"description": orEmpty(sh.Description),
-			"thumbnail":   orEmpty(sh.Thumbnail),
+			"id":            sh.ID,
+			"title":         sh.Title,
+			"type":          odNil(sh.Type),
+			"description":   orEmpty(sh.Description),
+			"thumbnail":     orEmpty(sh.Thumbnail),
 			"posterUrl16x9": orEmpty(sh.PosterURL16x9),
 			"posterUrl2x3":  orEmpty(sh.PosterURL2x3),
-			"seasonCount": sh.SeasonCount,
-			"createdAt":   odNil(sh.CreatedAt),
-			"bunnyGuid":   orEmpty(sh.BunnyGUID),
-			"seasons":     seasonList,
-			"published":   sh.Published,
+			"seasonCount":   sh.SeasonCount,
+			"createdAt":     odNil(sh.CreatedAt),
+			"bunnyGuid":     orEmpty(sh.BunnyGUID),
+			"seasons":       seasonList,
+			"published":     sh.Published,
 		})
 	}
 	return map[string]any{"shows": out}

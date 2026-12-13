@@ -136,13 +136,13 @@ func (s *server) insertRows(ctx context.Context, table string, rows []map[string
 
 func (s *server) syncRadioHistory(ctx context.Context, stationID int) (int, error) {
 	var history []struct {
-		ShID     int `json:"sh_id"`
-		PlayedAt int `json:"played_at"`
-		Duration int `json:"duration"`
-		Playlist string `json:"playlist"`
-		Streamer string `json:"streamer"`
-		IsRequest bool `json:"is_request"`
-		Song     struct {
+		ShID      int    `json:"sh_id"`
+		PlayedAt  int    `json:"played_at"`
+		Duration  int    `json:"duration"`
+		Playlist  string `json:"playlist"`
+		Streamer  string `json:"streamer"`
+		IsRequest bool   `json:"is_request"`
+		Song      struct {
 			ID     string `json:"id"`
 			Artist string `json:"artist"`
 			Title  string `json:"title"`
@@ -150,9 +150,9 @@ func (s *server) syncRadioHistory(ctx context.Context, stationID int) (int, erro
 			Album  string `json:"album"`
 			Genre  string `json:"genre"`
 		} `json:"song"`
-		ListenersStart int  `json:"listeners_start"`
-		ListenersEnd   int  `json:"listeners_end"`
-		DeltaTotal     int  `json:"delta_total"`
+		ListenersStart int   `json:"listeners_start"`
+		ListenersEnd   int   `json:"listeners_end"`
+		DeltaTotal     int   `json:"delta_total"`
 		IsVisible      *bool `json:"is_visible"`
 	}
 	if err := s.azuracastGet(ctx, fmt.Sprintf("/api/station/%d/history", stationID), &history); err != nil {
@@ -303,19 +303,19 @@ func (s *server) snapshotRadioNowPlaying(ctx context.Context, stationID int) (in
 
 func (s *server) snapshotRadioListeners(ctx context.Context, stationID int) (int, error) {
 	var listeners []struct {
-		IP          string `json:"ip"`
-		Hash        string `json:"hash"`
-		MountName   string `json:"mount_name"`
-		ConnectedOn int64  `json:"connected_on"`
-		ConnectedUntil int64 `json:"connected_until"`
+		IP             string `json:"ip"`
+		Hash           string `json:"hash"`
+		MountName      string `json:"mount_name"`
+		ConnectedOn    int64  `json:"connected_on"`
+		ConnectedUntil int64  `json:"connected_until"`
 		ConnectedTime  int    `json:"connected_time"`
-		Device     struct {
-			IsBrowser *bool  `json:"is_browser"`
-			IsMobile  *bool  `json:"is_mobile"`
-			IsBot     *bool  `json:"is_bot"`
-			Client    string `json:"client"`
+		Device         struct {
+			IsBrowser     *bool  `json:"is_browser"`
+			IsMobile      *bool  `json:"is_mobile"`
+			IsBot         *bool  `json:"is_bot"`
+			Client        string `json:"client"`
 			BrowserFamily string `json:"browser_family"`
-			OsFamily string `json:"os_family"`
+			OsFamily      string `json:"os_family"`
 		} `json:"device"`
 	}
 	if err := s.azuracastGet(ctx, fmt.Sprintf("/api/station/%d/listeners", stationID), &listeners); err != nil {
@@ -456,10 +456,10 @@ func (s *server) syncRadioCharts(ctx context.Context, stationID int) (map[string
 
 	// overview reports (country/browser/client/stream/listening_time)
 	overview := map[string]struct{ path, idField string }{
-		"radio_country":       {"by-country", "country_code"},
-		"radio_browser":       {"by-browser", "browser"},
-		"radio_client":        {"by-client", "client_raw"},
-		"radio_stream":        {"by-stream", "stream_id"},
+		"radio_country":        {"by-country", "country_code"},
+		"radio_browser":        {"by-browser", "browser"},
+		"radio_client":         {"by-client", "client_raw"},
+		"radio_stream":         {"by-stream", "stream_id"},
 		"radio_listening_time": {"by-listening-time", "label"},
 	}
 	for table, cfg := range overview {

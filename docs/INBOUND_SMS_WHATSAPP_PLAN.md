@@ -93,6 +93,11 @@ Firebase chat functions still active during migration).
 - inbound = **agent pushes** to the mesh;
 - outbound = **agent pulls** a mesh-side outbox queue, sends, then reports status.
 
+> **Update (Dec 2026):** Story Desk outbound alerts use a separate self-hosted
+> OpenWA session (`openwa-api` on Edge). That is an unofficial client and is
+> intentionally limited to low-volume, admin-managed alerts. This section's
+> official Cloud API decision still applies to listener/program chat.
+>
 ### 1.2 WhatsApp — Meta WhatsApp Business Cloud API (LOCKED)
 
 - Official `graph.facebook.com` API; WABA + phone number + system-user token; webhook

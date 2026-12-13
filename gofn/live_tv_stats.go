@@ -25,7 +25,7 @@ type OMENativeConnections struct {
 }
 
 type OMENativeResponse struct {
-	StatusCode int `json:"statusCode"`
+	StatusCode int    `json:"statusCode"`
 	Message    string `json:"message"`
 	Response   struct {
 		TotalConnections    int                  `json:"totalConnections"`
