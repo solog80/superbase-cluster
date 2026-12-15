@@ -398,15 +398,21 @@ func (s *server) queuePitchStatusWhatsApp(pitch map[string]any, status, reason, 
 	}()
 }
 
-func (s *server) queueReporterInviteWhatsApp(inviteID, name, phone, link, expires string) {
+func (s *server) queueReporterInviteWhatsApp(inviteID, name, phone, link, expires, role string) {
 	go func() {
 		if s.wa == nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		roleLabel := "reporter"
+		roleArticle := "a"
+		if strings.EqualFold(role, "editor") {
+			roleLabel = "editor"
+			roleArticle = "an"
+		}
 		var text strings.Builder
-		fmt.Fprintf(&text, "Salt Media News Desk\n\nHi %s, you have been invited to file stories on Salt Media's Story Desk.\n\nSign in with Google using this email address to accept:\n%s\n\nThe invite expires on %s.", name, link, expires)
+		fmt.Fprintf(&text, "Salt Media News Desk\n\nHi %s, you have been invited to join Salt Media's Story Desk as %s %s.\n\nSign in with Google using this email address to accept:\n%s\n\nThe invite expires on %s.", name, roleArticle, roleLabel, link, expires)
 		s.insertWhatsAppOutbox(ctx, "invite", inviteID, phone, "reporter_invite", text.String(), "invite:"+inviteID, map[string]any{"invite_id": inviteID})
 	}()
 }
@@ -463,9 +469,71 @@ func (s *server) queueWhatsAppContactCard(kind, recipientID, phone string) {
 
 func isInteractiveWhatsAppTemplate(key string) bool {
 	switch key {
-	case "pitch_flow", "pitch_help", "pitch_received", "pitch_review_help", "pitch_review_ack", "story_flow":
+	case "pitch_flow", "pitch_help", "pitch_received", "pitch_review_help", "pitch_review_ack", "story_flow", "story_review_help", "story_review_ack":
 		return true
 	default:
 		return false
 	}
+}
+
+func (s *server) queueStorySubmittedWhatsApp(storyID, actorID, title, storyDate, summary string, platforms []string) {
+	go func() {
+		if s.wa == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		reporterName := ""
+		if rep, err := s.fetchReporter(ctx, actorID); err == nil {
+			reporterName = strings.TrimSpace(toStr(rep["full_name"]))
+		}
+		if reporterName == "" {
+			reporterName, _ = s.userLabel(ctx, actorID)
+		}
+		if reporterName == "" {
+			reporterName = "A reporter"
+		}
+		labels := make([]string, 0, len(platforms))
+		for _, p := range platforms {
+			labels = append(labels, pitchPlatformLabel(p))
+		}
+		if len(labels) == 0 {
+			labels = []string{"—"}
+		}
+		link := strings.TrimSuffix(getenv("STORIES_APP_URL", "https://admin.saltmedia.ug"), "/") + "/story-audit/" + storyID
+		body, _, err := s.doRest(ctx, "users", url.Values{
+			"select":     {"id,name,phone,whatsapp_alerts,whatsapp_opted_out_at"},
+			"role":       {"in.(admin,editor)"},
+			"is_blocked": {"eq.false"},
+		})
+		if err != nil {
+			return
+		}
+		var users []map[string]any
+		_ = json.Unmarshal(body, &users)
+		seen := map[string]bool{}
+		version := time.Now().UTC().Format("20060102T150405")
+		for _, user := range users {
+			uid := strings.TrimSpace(toStr(user["id"]))
+			if uid == "" || uid == actorID || !whatsAppRecipientReady(user) {
+				continue
+			}
+			phone, _ := normalizeWhatsAppPhone(toStr(user["phone"]))
+			if seen[phone] {
+				continue
+			}
+			seen[phone] = true
+			var text strings.Builder
+			fmt.Fprintf(&text, "Salt Media News Desk\n\nNew story submitted: %s\n", truncateWhatsAppText(title, 140))
+			fmt.Fprintf(&text, "By %s\nPlatforms: %s\nDate: %s\n", reporterName, strings.Join(labels, ", "), storyDate)
+			if strings.TrimSpace(summary) != "" {
+				fmt.Fprintf(&text, "\nSummary:\n%s\n", truncateWhatsAppText(summary, 500))
+			}
+			fmt.Fprintf(&text, "\nOpen the Story Desk to review it: %s", link)
+			s.insertWhatsAppOutbox(ctx, "staff", uid, phone, "story_submitted", text.String(),
+				fmt.Sprintf("story-submitted:%s:%s:%s", storyID, uid, version), map[string]any{
+					"story_id": storyID, "event": "submitted",
+				})
+		}
+	}()
 }

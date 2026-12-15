@@ -246,6 +246,10 @@ func (s *server) handleReviewFiling(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "this filing is locked by a closed daily audit"})
 		return
 	}
+	if strings.TrimSpace(toStr(filing["submitted_at"])) == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "this platform has not been submitted for review"})
+		return
+	}
 	if toStr(story["status"]) == "withdrawn" {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "story was withdrawn"})
 		return
@@ -458,7 +462,7 @@ func (s *server) handleListAuditQueue(w http.ResponseWriter, r *http.Request) {
 	vals := url.Values{
 		"select": {"id,reporter_id,title,story_date,program,status,submitted_at," +
 			"reporters(full_name,email)," +
-			"story_filings(id,platform,weight,status,review_note,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at)," +
+			"story_filings(id,platform,weight,status,submitted_at,review_note,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at)," +
 			"story_media(id,kind,status,mime_type)"},
 		"story_date": {"eq." + date},
 		"status":     {"in.(" + strings.Join(clean, ",") + ")"},
@@ -478,11 +482,31 @@ func (s *server) handleListAuditQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	var rows []map[string]any
 	_ = json.Unmarshal(body, &rows)
+	rows = keepSubmittedFilings(rows)
 	if rows == nil {
 		rows = []map[string]any{}
 	}
 	s.attachReporterAvatars(ctx, rows)
 	writeJSON(w, http.StatusOK, map[string]any{"date": date, "stories": rows})
+}
+
+func keepSubmittedFilings(stories []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(stories))
+	for _, story := range stories {
+		rawFilings, _ := story["story_filings"].([]any)
+		kept := make([]any, 0, len(rawFilings))
+		for _, raw := range rawFilings {
+			if f, ok := raw.(map[string]any); ok && strings.TrimSpace(toStr(f["submitted_at"])) != "" {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		story["story_filings"] = kept
+		out = append(out, story)
+	}
+	return out
 }
 
 func auditTotals(stories []map[string]any) map[string]any {
@@ -555,7 +579,7 @@ func (s *server) handleGetDailyAudit(w http.ResponseWriter, r *http.Request) {
 	storiesBody, _, err := s.doRest(ctx, "stories", url.Values{
 		"select": {"id,reporter_id,title,story_date,program,status,submitted_at," +
 			"reporters(full_name,email)," +
-			"story_filings(id,platform,weight,status,review_note,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at)," +
+			"story_filings(id,platform,weight,status,submitted_at,review_note,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at)," +
 			"story_media(id,kind,status,mime_type)"},
 		"reporter_id": {"eq." + reporterID},
 		"story_date":  {"eq." + date},
@@ -568,6 +592,7 @@ func (s *server) handleGetDailyAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	var stories []map[string]any
 	_ = json.Unmarshal(storiesBody, &stories)
+	stories = keepSubmittedFilings(stories)
 	if stories == nil {
 		stories = []map[string]any{}
 	}

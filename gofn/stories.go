@@ -50,6 +50,27 @@ func isDeletableStoryStatus(status string) bool {
 	return status == "draft" || status == "changes_requested" || status == "withdrawn"
 }
 
+func storyHasUnsubmittedFilings(story map[string]any) bool {
+	filings, _ := story["story_filings"].([]any)
+	for _, raw := range filings {
+		if f, ok := raw.(map[string]any); ok && strings.TrimSpace(toStr(f["submitted_at"])) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func storyFilingMaps(story map[string]any) []map[string]any {
+	filings, _ := story["story_filings"].([]any)
+	out := make([]map[string]any, 0, len(filings))
+	for _, raw := range filings {
+		if f, ok := raw.(map[string]any); ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func validPlatform(p string) bool {
 	return p == "tv" || p == "radio" || p == "website" || p == "social" || p == "live_tv" || p == "live_radio"
 }
@@ -454,7 +475,7 @@ func (s *server) handleListStories(w http.ResponseWriter, r *http.Request) {
 	vals := url.Values{
 		"select": {"id,reporter_id,title,summary,story_date,program,status,submitted_at,created_at,updated_at,source,external_source,external_id,joomla_article_id,joomla_article_state," +
 			"reporters(full_name,email)," +
-			"story_filings(id,platform,weight,status,review_note,reviewed_by,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at,daily_audit_id)," +
+			"story_filings(id,platform,weight,status,submitted_at,review_note,reviewed_by,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at,daily_audit_id)," +
 			"story_media(id,kind,mime_type,size_bytes,duration_s,status,created_at)"},
 		"order": {"story_date.desc,created_at.desc"},
 		"limit": {strconv.Itoa(limit)},
@@ -548,7 +569,7 @@ func (s *server) handleGetStory(w http.ResponseWriter, r *http.Request) {
 	}
 	story["can_edit"] = isStoryAuthorRole(role) &&
 		toStr(story["reporter_id"]) == actorID &&
-		isEditableStoryStatus(toStr(story["status"]))
+		(isEditableStoryStatus(toStr(story["status"])) || storyHasUnsubmittedFilings(story))
 	story["can_download_media"] = storyCanDownloadMedia(story, role)
 	s.attachAuditClosures(ctx, []map[string]any{story})
 	s.attachFilingReviewers(ctx, []map[string]any{story})
@@ -715,8 +736,8 @@ func (s *server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := toStr(existing["status"])
-	if !isEditableStoryStatus(status) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "only draft, changes-requested or withdrawn stories can be edited"})
+	if !isEditableStoryStatus(status) && !storyHasUnsubmittedFilings(existing) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "only draft, changes-requested, withdrawn or partially submitted stories can be edited"})
 		return
 	}
 
@@ -769,8 +790,8 @@ func (s *server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 		if want[p] {
 			continue
 		}
-		if st := toStr(filing["status"]); st == "verified" {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot remove an approved platform filing"})
+		if st := toStr(filing["status"]); st == "verified" || strings.TrimSpace(toStr(filing["submitted_at"])) != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot remove a submitted or approved platform filing"})
 			return
 		}
 		_ = s.restDelete(ctx, "story_filings", "id=eq."+url.QueryEscape(toStr(filing["id"])))
@@ -794,6 +815,27 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id is required"})
 		return
 	}
+	var in struct {
+		Platforms []string `json:"platforms"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil && err != io.EOF {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
+			return
+		}
+	}
+	requested := map[string]bool{}
+	for _, p := range in.Platforms {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !validPlatform(p) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid platform"})
+			return
+		}
+		requested[p] = true
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
@@ -807,7 +849,7 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := toStr(story["status"])
-	if !isEditableStoryStatus(status) {
+	if !isEditableStoryStatus(status) && !storyHasUnsubmittedFilings(story) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "story is already submitted"})
 		return
 	}
@@ -817,6 +859,37 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	filings := storyFilingMaps(story)
+	var target []map[string]any
+	if len(requested) > 0 {
+		for _, f := range filings {
+			p := toStr(f["platform"])
+			if !requested[p] {
+				continue
+			}
+			if strings.TrimSpace(toStr(f["submitted_at"])) == "" || toStr(f["status"]) == "changes_requested" {
+				target = append(target, f)
+			}
+		}
+		if len(target) == 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "selected platforms are not awaiting submission"})
+			return
+		}
+	} else if isEditableStoryStatus(status) {
+		target = filings
+	} else {
+		for _, f := range filings {
+			if strings.TrimSpace(toStr(f["submitted_at"])) == "" || toStr(f["status"]) == "changes_requested" {
+				target = append(target, f)
+			}
+		}
+	}
+	if len(target) == 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "no platforms are awaiting submission"})
+		return
+	}
+
 	script := strings.TrimSpace(toStr(story["script_html"]))
 	webArticle := strings.TrimSpace(toStr(story["web_article_html"]))
 	scriptText := strings.TrimSpace(stripHTML(script))
@@ -840,33 +913,22 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// Platform requirements: TV needs video, Social accepts image or video,
-	// Radio needs audio (video is acceptable), Website needs the Website
-	// article body. TV/Radio/Social also require a script.
-	needsTV := false
-	needsSocial := false
-	needsAudio := false
-	needsScript := false
-	needsWebsiteArticle := false
-	if filings, ok := story["story_filings"].([]any); ok {
-		for _, raw := range filings {
-			f, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch toStr(f["platform"]) {
-			case "tv", "live_tv":
-				needsTV = true
-				needsScript = true
-			case "social":
-				needsSocial = true
-				needsScript = true
-			case "radio", "live_radio":
-				needsAudio = true
-				needsScript = true
-			case "website":
-				needsWebsiteArticle = true
-			}
+	needsTV, needsSocial, needsAudio, needsScript, needsWebsiteArticle := false, false, false, false, false
+	submitPlatforms := make([]string, 0, len(target))
+	for _, f := range target {
+		p := toStr(f["platform"])
+		if p != "" {
+			submitPlatforms = append(submitPlatforms, p)
+		}
+		switch p {
+		case "tv", "live_tv":
+			needsTV, needsScript = true, true
+		case "social":
+			needsSocial, needsScript = true, true
+		case "radio", "live_radio":
+			needsAudio, needsScript = true, true
+		case "website":
+			needsWebsiteArticle = true
 		}
 	}
 	if needsTV && !hasVideo {
@@ -892,29 +954,32 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	if err := s.restPatch(ctx, "stories", "id=eq."+url.QueryEscape(id), map[string]any{
-		"status":       "submitted",
 		"submitted_at": now,
 	}); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
-	// Reset filings for review.
-	if err := s.restPatch(ctx, "story_filings", "story_id=eq."+url.QueryEscape(id), map[string]any{
-		"status":             "pending",
-		"submitted_at":       now,
-		"reviewed_by":        nil,
-		"reviewed_at":        nil,
-		"review_note":        nil,
-		"review_reason_code": nil,
-		"rejection_state":    "none",
-		"second_reviewer_id": nil,
-		"second_reviewed_at": nil,
-	}); err != nil {
-		log.Printf("[story] reset filings failed story=%s: %v", id, err)
+	for _, f := range target {
+		if err := s.restPatch(ctx, "story_filings", "id=eq."+url.QueryEscape(toStr(f["id"])), map[string]any{
+			"status":             "pending",
+			"submitted_at":       now,
+			"reviewed_by":        nil,
+			"reviewed_at":        nil,
+			"review_note":        nil,
+			"review_reason_code": nil,
+			"rejection_state":    "none",
+			"second_reviewer_id": nil,
+			"second_reviewed_at": nil,
+		}); err != nil {
+			log.Printf("[story] reset filing failed story=%s filing=%s: %v", id, toStr(f["id"]), err)
+		}
 	}
-
-	s.recordStoryAudit(ctx, "story", id, "submitted", actorID, status, "submitted", "", nil)
+	s.recomputeStoryStatus(ctx, id)
 	updated, _ := s.storyByID(ctx, id)
+	nextStatus := toStr(updated["status"])
+	s.recordStoryAudit(ctx, "story", id, "submitted", actorID, status, nextStatus, "", map[string]any{"platforms": submitPlatforms})
+	s.queueStorySubmittedEmail(id, actorID, toStr(story["title"]), toStr(story["story_date"]), toStr(story["summary"]), submitPlatforms)
+	s.queueStorySubmittedWhatsApp(id, actorID, toStr(story["title"]), toStr(story["story_date"]), toStr(story["summary"]), submitPlatforms)
 	writeJSON(w, http.StatusOK, map[string]any{"story": updated})
 }
 

@@ -280,7 +280,9 @@ func (s *server) handleOpenWAWebhook(w http.ResponseWriter, r *http.Request) {
 			s.stopWhatsAppAlerts(ctx, toStr(event.Data["from"]))
 			break
 		}
-		if !s.handleWhatsAppPitchReviewReason(ctx, event.Data, event.IdempotencyKey) &&
+		if !s.handleWhatsAppStoryReviewReason(ctx, event.Data, event.IdempotencyKey) &&
+			!s.handleWhatsAppPitchReviewReason(ctx, event.Data, event.IdempotencyKey) &&
+			!s.handleWhatsAppStoryReview(ctx, event.Data, event.IdempotencyKey) &&
 			!s.handleWhatsAppPitchReview(ctx, event.Data, event.IdempotencyKey) &&
 			!s.handleWhatsAppStoryMedia(ctx, event.Data, event.IdempotencyKey) &&
 			!s.handleWhatsAppStory(ctx, event.Data, event.IdempotencyKey) {

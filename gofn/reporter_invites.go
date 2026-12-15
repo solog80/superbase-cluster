@@ -29,6 +29,7 @@ type reporterInviteInput struct {
 	JoomlaAuthorID         string   `json:"joomlaAuthorId"`
 	JoomlaAuthorName       string   `json:"joomlaAuthorName"`
 	WhatsAppAlerts         *bool    `json:"whatsappAlerts"`
+	Role                   string   `json:"role"`
 }
 
 func inviteWeight(v *float64, fallback float64) float64 {
@@ -60,14 +61,22 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "full name is required"})
 		return
 	}
+	inviteRole := strings.ToLower(strings.TrimSpace(in.Role))
+	if inviteRole == "" {
+		inviteRole = "reporter"
+	}
+	if inviteRole != "reporter" && inviteRole != "editor" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "role must be reporter or editor"})
+		return
+	}
 	token, err := randomHex(32)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	expires := time.Now().UTC().Add(7 * 24 * time.Hour)
-	isReporter := true
-	if in.IsReporter != nil {
+	isReporter := inviteRole == "reporter"
+	if in.IsReporter != nil && inviteRole == "reporter" {
 		isReporter = *in.IsReporter
 	}
 	whatsAppAlerts := false
@@ -89,6 +98,7 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 		"default_live_tv_weight":    inviteWeight(in.DefaultLiveTVWeight, 1.0),
 		"default_live_radio_weight": inviteWeight(in.DefaultLiveRadioWeight, 0.75),
 		"is_reporter":               isReporter,
+		"role":                      inviteRole,
 		"invited_by":                actorID,
 		"expires_at":                expires.Format(time.RFC3339),
 		"joomla_author_id":          nullIfEmpty(strings.TrimSpace(in.JoomlaAuthorID)),
@@ -109,9 +119,15 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 	if s.mail == nil {
 		log.Printf("[reporter-invite] SMTP not configured; link generated for %s", in.Email)
 	} else {
-		subject := "You're invited to Salt Media Story Desk"
-		text := fmt.Sprintf("Hi %s,\n\nYou have been invited to file stories on Salt Media's Story Desk.\n\nSign in with Google using this email address (%s) to accept the invite:\n%s\n\nThe invite expires on %s.\n", in.FullName, in.Email, link, expires.In(eastAfrica).Format("2 Jan 2006"))
-		content := fmt.Sprintf(`<p>Hi %s,</p><p>You have been invited to file stories on Salt Media's Story Desk.</p><p>Sign in with <strong>Google</strong> using this email address (<strong>%s</strong>) to accept the invite.</p><p><a href="%s" style="display:inline-block;background:#3f51b5;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;">Accept invite</a></p><p style="color:#6b7280;font-size:12px;">This invite expires on %s. If the button does not work, open %s</p>`, html.EscapeString(in.FullName), html.EscapeString(in.Email), html.EscapeString(link), expires.In(eastAfrica).Format("2 Jan 2006"), html.EscapeString(link))
+		roleLabel := "reporter"
+		roleArticle := "a"
+		if inviteRole == "editor" {
+			roleLabel = "editor"
+			roleArticle = "an"
+		}
+		subject := "You're invited to Salt Media Story Desk as " + roleArticle + " " + roleLabel
+		text := fmt.Sprintf("Hi %s,\n\nYou have been invited to join Salt Media's Story Desk as %s %s.\n\nSign in with Google using this email address (%s) to accept the invite:\n%s\n\nThe invite expires on %s.\n", in.FullName, roleArticle, roleLabel, in.Email, link, expires.In(eastAfrica).Format("2 Jan 2006"))
+		content := fmt.Sprintf(`<p>Hi %s,</p><p>You have been invited to join Salt Media's Story Desk as an <strong>%s</strong>.</p><p>Sign in with <strong>Google</strong> using this email address (<strong>%s</strong>) to accept the invite.</p><p><a href="%s" style="display:inline-block;background:#3f51b5;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;">Accept invite</a></p><p style="color:#6b7280;font-size:12px;">This invite expires on %s. If the button does not work, open %s</p>`, html.EscapeString(in.FullName), html.EscapeString(roleLabel), html.EscapeString(in.Email), html.EscapeString(link), expires.In(eastAfrica).Format("2 Jan 2006"), html.EscapeString(link))
 		htmlBody := renderEmailHTML(subject, subject, content)
 		if err := s.mail.send(in.Email, subject, text, htmlBody); err != nil {
 			log.Printf("[reporter-invite] send failed to=%s: %v", in.Email, err)
@@ -119,22 +135,27 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 			emailSent = true
 		}
 	}
-	if whatsAppAlerts && strings.TrimSpace(in.Phone) != "" {
+	whatsAppQueued := false
+	if phone, ok := normalizeWhatsAppPhone(in.Phone); ok {
+		whatsAppQueued = true
 		s.queueReporterInviteWhatsApp(
 			toStr(row["id"]),
 			in.FullName,
-			in.Phone,
+			phone,
 			link,
 			expires.In(eastAfrica).Format("2 Jan 2006"),
+			inviteRole,
 		)
 	}
 	log.Printf("[reporter-invite] created id=%s email=%s email_sent=%v", row["id"], in.Email, emailSent)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"success":      true,
-		"invitationId": row["id"],
-		"inviteLink":   link,
-		"expiresAt":    expires.Format(time.RFC3339),
-		"emailSent":    emailSent,
+		"success":        true,
+		"invitationId":   row["id"],
+		"inviteLink":     link,
+		"expiresAt":      expires.Format(time.RFC3339),
+		"emailSent":      emailSent,
+		"whatsappQueued": whatsAppQueued,
+		"role":           inviteRole,
 	})
 }
 
@@ -174,8 +195,22 @@ func (s *server) handleValidateReporterInvite(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]any{
 		"fullName":  toStr(inv["full_name"]),
 		"email":     toStr(inv["email"]),
+		"role":      inviteRole(inv),
 		"expiresAt": toStr(inv["expires_at"]),
 	})
+}
+
+func toBoolValue(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func inviteRole(inv map[string]any) string {
+	role := strings.ToLower(strings.TrimSpace(toStr(inv["role"])))
+	if role == "editor" {
+		return "editor"
+	}
+	return "reporter"
 }
 
 func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +262,7 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "sign in with the Google account matching the invited email address"})
 		return
 	}
+	inviteRole := inviteRole(inv)
 
 	// Do not silently downgrade an existing staff account.
 	if ub, _, err := s.doRest(ctx, "users", url.Values{"select": {"role"}, "id": {"eq." + in.UID}, "limit": {"1"}}); err == nil {
@@ -243,20 +279,20 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 
 	token, projectID, err := s.firebaseAdminToken(ctx)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not set the reporter role: " + err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not set the " + inviteRole + " role: " + err.Error()})
 		return
 	}
 	if _, err := s.firebaseAuthRPC(ctx, token, projectID, "/accounts:update", map[string]any{
 		"localId":          in.UID,
-		"customAttributes": `{"role":"reporter"}`,
+		"customAttributes": fmt.Sprintf(`{"role":"%s"}`, inviteRole),
 	}); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not set the reporter role: " + err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not set the " + inviteRole + " role: " + err.Error()})
 		return
 	}
 	userPatch := map[string]any{
 		"email":    in.Email,
 		"name":     toStr(inv["full_name"]),
-		"role":     "reporter",
+		"role":     inviteRole,
 		"is_admin": false,
 	}
 	if strings.TrimSpace(in.PhotoURL) != "" {
@@ -264,7 +300,7 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 	}
 	_ = s.upsertSupabaseUserRow(ctx, in.UID, userPatch)
 
-	if err := s.ensureReporterRow(ctx, in.UID, in.Email, "reporter"); err != nil {
+	if err := s.ensureReporterRow(ctx, in.UID, in.Email, inviteRole); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not create reporter profile: " + err.Error()})
 		return
 	}
@@ -279,7 +315,7 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 		"default_social_weight":     toFloat(inv["default_social_weight"]),
 		"default_live_tv_weight":    toFloat(inv["default_live_tv_weight"]),
 		"default_live_radio_weight": toFloat(inv["default_live_radio_weight"]),
-		"is_reporter":               inv["is_reporter"],
+		"is_reporter":               inviteRole == "reporter" && toBoolValue(inv["is_reporter"]),
 		"whatsapp_alerts":           inv["whatsapp_alerts"],
 		"active":                    true,
 		"joomla_author_id":          nilOrJSON(inv["joomla_author_id"]),
@@ -303,5 +339,5 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	log.Printf("[reporter-invite] claimed id=%s uid=%s email=%s", inv["id"], in.UID, in.Email)
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "role": "reporter"})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "role": inviteRole})
 }

@@ -1008,8 +1008,8 @@ func (s *server) handleCreateStoryDownload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	status := toStr(story["status"])
-	if !isEditableStoryStatus(status) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "media links can only be fetched into drafts or changes-requested stories"})
+	if !isEditableStoryStatus(status) && !storyHasUnsubmittedFilings(story) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "media links can only be fetched while a platform is still awaiting submission"})
 		return
 	}
 

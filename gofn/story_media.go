@@ -195,8 +195,8 @@ func (s *server) handleStoryUploadInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := toStr(story["status"])
-	if !isEditableStoryStatus(st) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "media can only be added to drafts or changes-requested stories"})
+	if !isEditableStoryStatus(st) && !storyHasUnsubmittedFilings(story) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "media can only be added while a platform is still awaiting submission"})
 		return
 	}
 
@@ -251,22 +251,23 @@ func (s *server) handleStoryUploadInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	uploadToken, _ := s.createStoryUploadToken(uploadID, actorID, time.Now().UTC().Add(24*time.Hour))
+	resp := map[string]any{
 		"uploadId":  uploadID,
 		"mediaId":   mediaID,
 		"key":       key,
 		"chunkSize": storyChunkSize(),
 		"maxBytes":  storyMaxBytes(),
 		"kind":      kind,
-	})
+	}
+	if uploadToken != "" {
+		resp["uploadToken"] = uploadToken
+		resp["partUrl"] = s.storyPublicAPIBase() + "/storyUploadPart"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *server) handleStoryUploadPart(w http.ResponseWriter, r *http.Request) {
-	actorID, role := s.storyActor(r)
-	if !isStoryAuthorRole(role) || actorID == "" {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "reporter, editor or admin role required"})
-		return
-	}
 	root := storyUploadRoot()
 	uploadID := strings.TrimSpace(r.URL.Query().Get("uploadId"))
 	part := atoiDefault(r.URL.Query().Get("part"), -1)
@@ -274,6 +275,25 @@ func (s *server) handleStoryUploadPart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "part is required"})
 		return
 	}
+
+	var actorID string
+	if s.isServiceKey(r) {
+		var role string
+		actorID, role = s.storyActor(r)
+		if !isStoryAuthorRole(role) || actorID == "" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "reporter, editor or admin role required"})
+			return
+		}
+	} else {
+		token := strings.TrimSpace(r.URL.Query().Get("token"))
+		var err error
+		actorID, err = s.verifyStoryUploadToken(token, uploadID)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+
 	meta, err := readStoryUploadMeta(root, uploadID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -504,7 +524,7 @@ func (s *server) handleStoryUploadComplete(w http.ResponseWriter, r *http.Reques
 
 func (s *server) storyMediaRow(ctx context.Context, id string) (map[string]any, error) {
 	body, _, err := s.doRest(ctx, "story_media", url.Values{
-		"select": {"*,stories(id,reporter_id,status,title,archived_at,story_filings(status))"},
+		"select": {"*,stories(id,reporter_id,status,title,archived_at,story_filings(status,submitted_at))"},
 		"id":     {"eq." + id},
 	})
 	if err != nil {
@@ -593,16 +613,20 @@ func (s *server) handleGetStoryMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := toStr(row["storage_key"])
-	provider := toStr(row["provider"])
-	download := strings.TrimSpace(r.URL.Query().Get("download")) == "1"
-	if download && isEditorRole(role) {
+	serveDownload := strings.TrimSpace(r.URL.Query().Get("download")) == "1"
+	if serveDownload && isEditorRole(role) {
 		story, _ := row["stories"].(map[string]any)
 		if !storyCanDownloadMedia(story, role) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "media download is locked until the story has an approved filing"})
 			return
 		}
 	}
+	s.serveStoryMedia(w, r, row, serveDownload)
+}
+
+func (s *server) serveStoryMedia(w http.ResponseWriter, r *http.Request, row map[string]any, download bool) {
+	key := toStr(row["storage_key"])
+	provider := toStr(row["provider"])
 	if download {
 		name := path.Base(key)
 		if title := strings.TrimSpace(mediaStoryTitle(row)); title != "" {
@@ -617,7 +641,6 @@ func (s *server) handleGetStoryMedia(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	}
-
 	if provider == "supabase" {
 		base := strings.TrimSuffix(getenv("PUBLIC_URL", "https://edge.solofx.net"), "/")
 		publicURL := base + "/storage/v1/object/public/" + storyStorageBucket() + "/" + key
@@ -625,8 +648,6 @@ func (s *server) handleGetStoryMedia(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, publicURL, http.StatusFound)
 			return
 		}
-		// Attachment downloads need the body, so proxy the public object instead
-		// of redirecting (a redirect would drop Content-Disposition).
 		resp, err := (&http.Client{Timeout: 15 * time.Minute}).Get(publicURL)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -646,13 +667,12 @@ func (s *server) handleGetStoryMedia(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, resp.Body)
 		return
 	}
-
 	cfg := s.storyS3Config()
 	if cfg == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "QNAP storage is not configured"})
 		return
 	}
-	resp, err := s.s3GetObject(ctx, cfg, key, r.Header.Get("Range"))
+	resp, err := s.s3GetObject(r.Context(), cfg, key, r.Header.Get("Range"))
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
@@ -682,13 +702,16 @@ func (s *server) handleDeleteStoryMedia(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	if mediaReporterID(row) != actorID {
+	if mediaReporterID(row) != actorID && !isEditorRole(role) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "not your media"})
 		return
 	}
 	st := mediaStoryStatus(row)
-	if !isEditableStoryStatus(st) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "media can only be removed from drafts or changes-requested stories"})
+	mediaStatus := toStr(row["status"])
+	cleanupOnly := mediaStatus == "failed" || mediaStatus == "uploading"
+	storyMap, _ := row["stories"].(map[string]any)
+	if !isEditableStoryStatus(st) && !storyHasUnsubmittedFilings(storyMap) && !cleanupOnly {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "media can only be removed while a platform is still awaiting submission"})
 		return
 	}
 	key := toStr(row["storage_key"])
@@ -1152,7 +1175,8 @@ func (s *server) handleStoryUploadStatus(w http.ResponseWriter, r *http.Request)
 		uploaded = append(uploaded, map[string]any{"part": i, "bytes": st.Size()})
 		uploadedBytes += st.Size()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	uploadToken, _ := s.createStoryUploadToken(uploadID, meta.ReporterID, time.Now().UTC().Add(24*time.Hour))
+	resp := map[string]any{
 		"uploadId":      uploadID,
 		"mediaId":       meta.MediaID,
 		"storyId":       meta.StoryID,
@@ -1165,7 +1189,12 @@ func (s *server) handleStoryUploadStatus(w http.ResponseWriter, r *http.Request)
 		"uploadedBytes": uploadedBytes,
 		"uploadedParts": uploaded,
 		"complete":      uploadedBytes == meta.Size,
-	})
+	}
+	if uploadToken != "" {
+		resp["uploadToken"] = uploadToken
+		resp["partUrl"] = s.storyPublicAPIBase() + "/storyUploadPart"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *server) storageDeleteObject(ctx context.Context, bucket, path string) error {

@@ -183,7 +183,8 @@ func main() {
 func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "apikey, Authorization, Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "apikey, Authorization, Content-Type, Range")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -353,6 +354,12 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleSendWhatsAppTest(w, r)
+	case "sendStorySubmittedEmailTest":
+		if !s.isServiceKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: Admin access required"})
+			return
+		}
+		s.handleSendStorySubmittedEmailTest(w, r)
 	case "getAnalyticsMetrics":
 		s.handleGetAnalyticsMetrics(w, r)
 	case "getFirebaseAnalytics":
@@ -671,7 +678,11 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		case "myPayout":
 			s.handleMyPayout(w, r)
 		}
-	case "storyUploadInit", "storyUploadPart", "storyUploadComplete", "storyUploadStatus", "getStoryMedia", "deleteStoryMedia":
+	case "storyUploadPart":
+		s.handleStoryUploadPart(w, r)
+	case "getSharedStoryMedia":
+		s.handleGetSharedStoryMedia(w, r)
+	case "storyUploadInit", "storyUploadComplete", "storyUploadStatus", "getStoryMedia", "signStoryMedia", "deleteStoryMedia", "createStoryMediaShare":
 		if !s.isServiceKey(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: service key required"})
 			return
@@ -679,16 +690,18 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 		switch name {
 		case "storyUploadInit":
 			s.handleStoryUploadInit(w, r)
-		case "storyUploadPart":
-			s.handleStoryUploadPart(w, r)
 		case "storyUploadComplete":
 			s.handleStoryUploadComplete(w, r)
 		case "storyUploadStatus":
 			s.handleStoryUploadStatus(w, r)
 		case "getStoryMedia":
 			s.handleGetStoryMedia(w, r)
+		case "signStoryMedia":
+			s.handleSignStoryMedia(w, r)
 		case "deleteStoryMedia":
 			s.handleDeleteStoryMedia(w, r)
+		case "createStoryMediaShare":
+			s.handleCreateStoryMediaShare(w, r)
 		}
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "function '" + name + "' not found"})
@@ -746,7 +759,9 @@ func (s *server) publicFn(name string) bool {
 		"yoIpn",
 		"yoFailure",
 		"momoCallback",
-		"openwaWebhook":
+		"openwaWebhook",
+		"storyUploadPart",
+		"getSharedStoryMedia":
 		return true
 	}
 	return false

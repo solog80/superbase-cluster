@@ -539,5 +539,17 @@ func (s *server) submitWhatsAppStory(ctx context.Context, actorID, storyID strin
 		"second_reviewer_id": nil, "second_reviewed_at": nil,
 	})
 	s.recordStoryAudit(ctx, "story", storyID, "submitted", actorID, status, "submitted", "", map[string]any{"source": "whatsapp"})
+	var submitPlatforms []string
+	if filings, ok := story["story_filings"].([]any); ok {
+		for _, raw := range filings {
+			if f, ok := raw.(map[string]any); ok {
+				if p := toStr(f["platform"]); p != "" {
+					submitPlatforms = append(submitPlatforms, p)
+				}
+			}
+		}
+	}
+	s.queueStorySubmittedEmail(storyID, actorID, toStr(story["title"]), toStr(story["story_date"]), toStr(story["summary"]), submitPlatforms)
+	s.queueStorySubmittedWhatsApp(storyID, actorID, toStr(story["title"]), toStr(story["story_date"]), toStr(story["summary"]), submitPlatforms)
 	return nil
 }
