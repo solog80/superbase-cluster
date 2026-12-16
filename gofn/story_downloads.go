@@ -158,6 +158,8 @@ func detectStoryProvider(rawURL string) string {
 		return "wetransfer"
 	case host == "transfernow.net" || strings.HasSuffix(host, ".transfernow.net"):
 		return "transfernow"
+	case host == "fromsmash.com" || strings.HasSuffix(host, ".fromsmash.com") || host == "fromsmash.co" || strings.HasSuffix(host, ".fromsmash.co"):
+		return "fromsmash"
 	default:
 		return "direct"
 	}
@@ -215,6 +217,12 @@ func (s *server) resolveStoryMediaURL(ctx context.Context, rawURL string) (strin
 			return "", "transfernow", err
 		}
 		return link, "transfernow", nil
+	case host == "fromsmash.com" || strings.HasSuffix(host, ".fromsmash.com"):
+		link, err := s.resolveFromSmash(ctx, u)
+		if err != nil {
+			return "", "fromsmash", err
+		}
+		return link, "fromsmash", nil
 	default:
 		return u.String(), "direct", nil
 	}
@@ -307,6 +315,130 @@ func transferNowIDs(u *url.URL) (transferID, secret, fileID string) {
 		fileID = strings.TrimSpace(q.Get("previewFile"))
 	}
 	return transferID, secret, fileID
+}
+
+func (s *server) resolveFromSmash(ctx context.Context, u *url.URL) (string, error) {
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	transferID := ""
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			transferID = p
+			break
+		}
+	}
+	if transferID == "" {
+		return "", fmt.Errorf("could not read Smash transfer id from this link")
+	}
+
+	client := newStoryFetcherClient()
+	accReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://iam.eu-west-3.fromsmash.co/account", strings.NewReader("{}"))
+	if err != nil {
+		return "", err
+	}
+	accReq.Header.Set("User-Agent", storyFetcherUA)
+	accReq.Header.Set("Content-Type", "application/json")
+	accReq.Header.Set("Accept", "application/json")
+	accResp, err := client.Do(accReq)
+	if err != nil {
+		return "", fmt.Errorf("could not contact Smash: %w", err)
+	}
+	accBody, _ := io.ReadAll(io.LimitReader(accResp.Body, 1<<20))
+	accResp.Body.Close()
+	if accResp.StatusCode >= 300 {
+		return "", fmt.Errorf("Smash guest session failed (%d)", accResp.StatusCode)
+	}
+	var acc struct {
+		Account struct {
+			Token struct {
+				Token string `json:"token"`
+			} `json:"token"`
+		} `json:"account"`
+	}
+	if err := json.Unmarshal(accBody, &acc); err != nil || strings.TrimSpace(acc.Account.Token.Token) == "" {
+		return "", fmt.Errorf("Smash did not return a guest token")
+	}
+	token := strings.TrimSpace(acc.Account.Token.Token)
+
+	regions := []string{"eu-central-1", "eu-west-3", "eu-west-1", "eu-west-2", "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1"}
+	type smashFile struct {
+		Download string `json:"download"`
+		Name     string `json:"name"`
+		Ext      string `json:"ext"`
+		Size     int64  `json:"size"`
+	}
+	for _, region := range regions {
+		endpoint := fmt.Sprintf("https://transfer.%s.fromsmash.co/transfer/%s/files/preview?version=07-2020", region, url.PathEscape(transferID))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("User-Agent", storyFetcherUA)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			return "", fmt.Errorf("Smash transfer could not be read (%d); it may be expired or password-protected", resp.StatusCode)
+		}
+		var out struct {
+			Files []smashFile `json:"files"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil || len(out.Files) == 0 {
+			return "", fmt.Errorf("Smash transfer has no downloadable files")
+		}
+		pick := ""
+		// Prefer video, then audio, then image, then first downloadable file.
+		for _, want := range []string{"video", "audio", "image", ""} {
+			for _, f := range out.Files {
+				dl := strings.TrimSpace(f.Download)
+				if dl == "" {
+					continue
+				}
+				if want == "" {
+					pick = dl
+					break
+				}
+				ext := strings.ToLower(strings.TrimSpace(f.Ext))
+				if ext == "" {
+					ext = strings.ToLower(filepath.Ext(f.Name))
+				}
+				if ext != "" && !strings.HasPrefix(ext, ".") {
+					ext = "." + ext
+				}
+				mt := storyMimeForFilename("file" + ext)
+				if mt == "" {
+					mt = cleanContentType(mime.TypeByExtension(ext))
+				}
+				if kind, ok := storyKindForMime(mt); ok && kind == want {
+					pick = dl
+					break
+				}
+			}
+			if pick != "" {
+				break
+			}
+		}
+		if pick == "" {
+			return "", fmt.Errorf("Smash transfer did not include a direct download URL")
+		}
+		parsed, err := url.Parse(pick)
+		if err != nil {
+			return "", fmt.Errorf("Smash returned an invalid download URL")
+		}
+		if err := validatePublicStoryURL(parsed); err != nil {
+			return "", err
+		}
+		return pick, nil
+	}
+	return "", fmt.Errorf("Smash transfer was not found; it may have expired")
 }
 
 func (s *server) resolveWeTransfer(ctx context.Context, rawURL string) (string, error) {

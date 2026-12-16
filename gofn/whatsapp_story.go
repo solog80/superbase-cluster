@@ -45,6 +45,8 @@ func storyProviderLabel(provider string) string {
 		return "WeTransfer"
 	case "transfernow":
 		return "TransferNow"
+	case "fromsmash":
+		return "Smash"
 	default:
 		return "direct link"
 	}
@@ -158,7 +160,7 @@ func (s *server) sendWhatsAppStoryPrompt(ctx context.Context, reporterID, phone,
 	case "article":
 		body = "Send the Website article.\n\nReply CANCEL to stop."
 	case "media":
-		body = "Send images, videos, audio files, or a public media link (Google Drive, Dropbox, WeTransfer, TransferNow, or direct MP4/MP3).\nYou can send several. Reply DONE when finished, or SAVE to keep the draft.\n\nReply CANCEL to stop."
+		body = "Send images, videos, audio files, or a public media link (Smash, Google Drive, Dropbox, WeTransfer, TransferNow, or direct MP4/MP3).\nYou can send several. Reply DONE when finished, or SAVE to keep the draft.\n\nReply CANCEL to stop."
 	case "confirm":
 		body = "Story ready.\n\nReply SEND to submit for review or SAVE to keep it as a draft."
 	default:

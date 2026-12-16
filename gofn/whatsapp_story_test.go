@@ -61,7 +61,20 @@ func TestExtractWhatsAppMediaURLs(t *testing.T) {
 	if len(urls) != 1 || urls[0] != "https://drive.google.com/file/d/abc123/view?usp=sharing" {
 		t.Fatalf("unexpected urls: %+v", urls)
 	}
+	smashURLs := extractWhatsAppMediaURLs("https://fromsmash.com/ZHDFaKQn6e-dt")
+	if len(smashURLs) != 1 || smashURLs[0] != "https://fromsmash.com/ZHDFaKQn6e-dt" {
+		t.Fatalf("unexpected smash urls: %+v", smashURLs)
+	}
 	if got := extractWhatsAppMediaURLs("DONE"); len(got) != 0 {
 		t.Fatalf("expected no urls for plain text, got %+v", got)
+	}
+}
+
+func TestDetectStoryProviderFromSmash(t *testing.T) {
+	if got := detectStoryProvider("https://fromsmash.com/ZHDFaKQn6e-dt"); got != "fromsmash" {
+		t.Fatalf("expected fromsmash provider, got %q", got)
+	}
+	if got := storyProviderLabel("fromsmash"); got != "Smash" {
+		t.Fatalf("expected Smash label, got %q", got)
 	}
 }
