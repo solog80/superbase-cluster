@@ -15,6 +15,40 @@ import (
 
 var whatsAppStoryCommand = regexp.MustCompile(`(?i)^\s*(?:@\s*|#)?story\b[:\-]?\s*`)
 var whatsAppFilePitchCommand = regexp.MustCompile(`(?i)^\s*(?:@\s*|#)?(?:file|start)\s*$`)
+var whatsAppURLPattern = regexp.MustCompile(`https?://[^\s<>"]+`)
+
+func extractWhatsAppMediaURLs(text string) []string {
+	matches := whatsAppURLPattern.FindAllString(text, 5)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(matches))
+	for _, raw := range matches {
+		cleaned := strings.TrimRight(raw, ".,);]!?\"'")
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+	}
+	return out
+}
+
+func storyProviderLabel(provider string) string {
+	switch provider {
+	case "google_drive":
+		return "Google Drive"
+	case "dropbox":
+		return "Dropbox"
+	case "wetransfer":
+		return "WeTransfer"
+	case "transfernow":
+		return "TransferNow"
+	default:
+		return "direct link"
+	}
+}
 
 func isWhatsAppStoryCommand(body string) bool {
 	return whatsAppStoryCommand.MatchString(strings.TrimSpace(body))
@@ -124,7 +158,7 @@ func (s *server) sendWhatsAppStoryPrompt(ctx context.Context, reporterID, phone,
 	case "article":
 		body = "Send the Website article.\n\nReply CANCEL to stop."
 	case "media":
-		body = "Send images, videos or audio files.\nYou can send several. Reply DONE when finished, or SAVE to keep the draft.\n\nReply CANCEL to stop."
+		body = "Send images, videos, audio files, or a public media link (Google Drive, Dropbox, WeTransfer, TransferNow, or direct MP4/MP3).\nYou can send several. Reply DONE when finished, or SAVE to keep the draft.\n\nReply CANCEL to stop."
 	case "confirm":
 		body = "Story ready.\n\nReply SEND to submit for review or SAVE to keep it as a draft."
 	default:
@@ -315,7 +349,7 @@ func (s *server) startWhatsAppStoryFromPitch(ctx context.Context, reporter map[s
 	case "article":
 		stepPrompt = "Send the Website article."
 	default:
-		stepPrompt = "Send images, videos or audio files.\nYou can send several. Reply DONE when finished, or SAVE to keep the draft."
+		stepPrompt = "Send images, videos, audio files, or a public media link (Google Drive, Dropbox, WeTransfer, TransferNow, or direct MP4/MP3).\nYou can send several. Reply DONE when finished, or SAVE to keep the draft."
 	}
 	var b strings.Builder
 	if !allowExistingPicker {
@@ -589,6 +623,10 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "media"})
 		s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "media", title)
 	case "media":
+		if urls := extractWhatsAppMediaURLs(text); len(urls) > 0 {
+			s.handleWhatsAppStoryMediaLinks(ctx, reporterID, phone, storyID, sourceID, urls, false)
+			return true
+		}
 		switch strings.ToLower(strings.TrimSpace(text)) {
 		case "done":
 			ready, processing, failed, err := s.whatsAppStoryMediaStatus(ctx, storyID)
@@ -597,12 +635,12 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 			}
 			if processing > 0 {
 				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
-					"Media is still processing. Please wait a moment, then reply DONE again.", "story-flow-media-wait:"+sourceID, map[string]any{"step": "media"})
+					"Media is still downloading/processing. Please wait until I confirm it's ready, then reply DONE again.", "story-flow-media-wait:"+sourceID, map[string]any{"step": "media"})
 				return true
 			}
-			if failed > 0 {
+			if failed > 0 && ready == 0 {
 				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
-					fmt.Sprintf("%d media file(s) failed. Remove them in the app or send replacements, then reply DONE.", failed), "story-flow-media-fail:"+sourceID, map[string]any{"step": "media"})
+					fmt.Sprintf("%d media file/link(s) failed. Send a replacement file or public link, then reply DONE.", failed), "story-flow-media-fail:"+sourceID, map[string]any{"step": "media"})
 				return true
 			}
 			_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "confirm"})
@@ -611,13 +649,25 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 			s.saveWhatsAppStory(ctx, reporter, session, phone, sourceID)
 		default:
 			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
-				"Send an image, video or audio file, then reply DONE. Or reply SAVE to keep the draft.", "story-flow-media-prompt:"+sourceID, map[string]any{"step": "media"})
+				"Send an image, video, audio file, or a public media link, then reply DONE. Or reply SAVE to keep the draft.", "story-flow-media-prompt:"+sourceID, map[string]any{"step": "media"})
 		}
 	case "confirm":
+		if urls := extractWhatsAppMediaURLs(text); len(urls) > 0 {
+			s.handleWhatsAppStoryMediaLinks(ctx, reporterID, phone, storyID, sourceID, urls, true)
+			return true
+		}
 		switch strings.ToLower(strings.TrimSpace(text)) {
 		case "send":
+			_, processing, _, _ := s.whatsAppStoryMediaStatus(ctx, storyID)
+			if processing > 0 {
+				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+					"Media is still downloading/processing. Please wait until I confirm it's ready, then reply SEND.", "story-flow-send-wait:"+sourceID, map[string]any{"step": "confirm"})
+				return true
+			}
 			if err := s.submitWhatsAppStory(ctx, reporterID, storyID); err != nil {
-				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow", err.Error(), "story-flow-submit-error:"+sourceID, map[string]any{"step": "confirm"})
+				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+					err.Error()+"\n\nYou can send the missing video/file or paste a public video link right here, or reply SAVE to finish in the app.",
+					"story-flow-submit-error:"+sourceID, map[string]any{"step": "confirm"})
 				return true
 			}
 			s.finalizeWhatsAppStoryPitch(ctx, session, storyID, reporterID)
@@ -755,6 +805,45 @@ func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, s
 	return storyID, nil
 }
 
+func (s *server) handleWhatsAppStoryMediaLinks(ctx context.Context, reporterID, phone, storyID, sourceID string, urls []string, fromConfirm bool) {
+	if storyID == "" {
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			"No active story draft found. Send @story to start over.", "story-flow-link-nostory:"+sourceID, map[string]any{"step": "media"})
+		return
+	}
+	if fromConfirm {
+		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "media"})
+	}
+	queued := 0
+	providers := []string{}
+	var lastErr error
+	for _, u := range urls {
+		job, _, _, err := s.queueStoryDownloadLink(ctx, reporterID, storyID, u)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		queued++
+		if p := storyProviderLabel(toStr(job["provider"])); p != "" {
+			providers = append(providers, p)
+		}
+	}
+	if queued == 0 {
+		msg := "Could not queue that link."
+		if lastErr != nil {
+			msg = fmt.Sprintf("Could not queue that link: %s.", lastErr.Error())
+		}
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			msg+"\n\nSend a public link (Google Drive, Dropbox, WeTransfer, TransferNow, or direct MP4/MP3), or send the file directly.",
+			"story-flow-link-err:"+sourceID, map[string]any{"step": "media"})
+		return
+	}
+	via := strings.Join(providers, ", ")
+	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+		fmt.Sprintf("Media link queued (%s). Downloading now — I'll message you once it's attached, then reply DONE.", via),
+		"story-flow-link-queued:"+sourceID, map[string]any{"step": "media", "story_id": storyID})
+}
+
 func (s *server) whatsAppStoryMediaStatus(ctx context.Context, storyID string) (ready, processing, failed int, err error) {
 	body, _, err := s.doRest(ctx, "story_media", url.Values{
 		"select":   {"status"},
@@ -775,6 +864,22 @@ func (s *server) whatsAppStoryMediaStatus(ctx context.Context, storyID string) (
 			processing++
 		case "failed":
 			failed++
+		}
+	}
+	if jobsBody, _, jerr := s.doRest(ctx, "story_download_jobs", url.Values{
+		"select":   {"status"},
+		"story_id": {"eq." + storyID},
+	}); jerr == nil {
+		var jobs []map[string]any
+		if json.Unmarshal(jobsBody, &jobs) == nil {
+			for _, j := range jobs {
+				switch toStr(j["status"]) {
+				case "queued", "downloading":
+					processing++
+				case "failed":
+					failed++
+				}
+			}
 		}
 	}
 	return ready, processing, failed, nil

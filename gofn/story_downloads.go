@@ -880,6 +880,7 @@ func (s *server) runStoryDownload(ctx context.Context, job storyDownloadJob) err
 		return err
 	}
 	log.Printf("[story-download] ready job=%s story=%s media=%s type=%s bytes=%d via=%s source=%s", job.ID, job.StoryID, media["id"], mimeType, size, provider, job.SourceURL)
+	s.notifyWhatsAppStoryLinkStatus(ctx, job.ReporterID, job.StoryID, job.ID, kind, "")
 	return nil
 }
 
@@ -932,6 +933,9 @@ func (s *server) processOneStoryDownload(ctx context.Context) bool {
 		}
 		_ = s.restPatch(ctx, "story_download_jobs", "id=eq."+url.QueryEscape(job.ID), upd)
 		log.Printf("[story-download] job=%s attempt=%d failed: %v", job.ID, attempts, err)
+		if attempts >= storyDownloadMaxTries {
+			s.notifyWhatsAppStoryLinkStatus(ctx, job.ReporterID, job.StoryID, job.ID, "", msg)
+		}
 	}
 	return true
 }
@@ -958,6 +962,95 @@ func (s *server) startStoryDownloader(ctx context.Context) {
 	log.Printf("[story-download] worker started")
 }
 
+func (s *server) queueStoryDownloadLink(ctx context.Context, actorID, storyID, rawURL string) (map[string]any, bool, int, error) {
+	sourceURL := strings.TrimSpace(rawURL)
+	if sourceURL == "" {
+		return nil, false, http.StatusBadRequest, fmt.Errorf("url is required")
+	}
+	if len(sourceURL) > 4000 {
+		return nil, false, http.StatusBadRequest, fmt.Errorf("url is too long")
+	}
+	u, err := url.Parse(sourceURL)
+	if err != nil || u.User != nil {
+		return nil, false, http.StatusBadRequest, fmt.Errorf("invalid link")
+	}
+	if err := validatePublicStoryURL(u); err != nil {
+		return nil, false, http.StatusBadRequest, err
+	}
+
+	story, err := s.storyByID(ctx, storyID)
+	if err != nil {
+		return nil, false, http.StatusNotFound, err
+	}
+	if toStr(story["reporter_id"]) != actorID {
+		return nil, false, http.StatusForbidden, fmt.Errorf("not your story")
+	}
+	status := toStr(story["status"])
+	if !isEditableStoryStatus(status) && !storyHasUnsubmittedFilings(story) {
+		return nil, false, http.StatusConflict, fmt.Errorf("media links can only be fetched while a platform is still awaiting submission")
+	}
+
+	if body, _, err := s.doRest(ctx, "story_download_jobs", url.Values{
+		"select":     {"*"},
+		"story_id":   {"eq." + storyID},
+		"source_url": {"eq." + sourceURL},
+		"status":     {"in.(queued,downloading)"},
+		"limit":      {"1"},
+	}); err == nil {
+		var existing []map[string]any
+		if json.Unmarshal(body, &existing) == nil && len(existing) > 0 {
+			return existing[0], true, http.StatusOK, nil
+		}
+	}
+
+	job := map[string]any{
+		"id":          newUUID(),
+		"story_id":    storyID,
+		"reporter_id": actorID,
+		"source_url":  sourceURL,
+		"provider":    detectStoryProvider(sourceURL),
+		"status":      "queued",
+		"attempts":    0,
+	}
+	if err := s.restPostRow(ctx, "story_download_jobs", job); err != nil {
+		return nil, false, http.StatusBadGateway, err
+	}
+	log.Printf("[story-download] queued job=%s story=%s provider=%s source=%s", job["id"], storyID, job["provider"], sourceURL)
+	return job, false, http.StatusAccepted, nil
+}
+
+func (s *server) notifyWhatsAppStoryLinkStatus(ctx context.Context, reporterID, storyID, jobID, kind, errMsg string) {
+	if s.wa == nil || reporterID == "" || storyID == "" {
+		return
+	}
+	session := s.getWhatsAppStorySession(ctx, reporterID)
+	if session == nil || toStr(session["story_id"]) != storyID {
+		return
+	}
+	phone := toStr(session["phone"])
+	if phone == "" {
+		return
+	}
+	if errMsg != "" {
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			fmt.Sprintf("Could not download your media link (%s).\n\nCheck that the link is public and try another link, send the file directly, or reply SAVE to finish in the app.", truncateWhatsAppText(errMsg, 220)),
+			"story-link-failed:"+jobID, map[string]any{"step": "media", "story_id": storyID, "job_id": jobID})
+		return
+	}
+	label := "Media"
+	switch kind {
+	case "video":
+		label = "Video"
+	case "audio":
+		label = "Audio"
+	case "image":
+		label = "Image"
+	}
+	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+		fmt.Sprintf("%s link downloaded and attached! Send more files/links, or reply DONE to review and submit.", label),
+		"story-link-ready:"+jobID, map[string]any{"step": "media", "story_id": storyID, "job_id": jobID})
+}
+
 func (s *server) handleCreateStoryDownload(w http.ResponseWriter, r *http.Request) {
 	actorID, role := s.storyActor(r)
 	if !isStoryAuthorRole(role) || actorID == "" {
@@ -976,72 +1069,16 @@ func (s *server) handleCreateStoryDownload(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
 		return
 	}
-	sourceURL := strings.TrimSpace(in.URL)
-	if sourceURL == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "url is required"})
-		return
-	}
-	if len(sourceURL) > 4000 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "url is too long"})
-		return
-	}
-	u, err := url.Parse(sourceURL)
-	if err != nil || u.User != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid link"})
-		return
-	}
-	if err := validatePublicStoryURL(u); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 
-	story, err := s.storyByID(ctx, storyID)
+	job, _, code, err := s.queueStoryDownloadLink(ctx, actorID, storyID, in.URL)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
 	}
-	if toStr(story["reporter_id"]) != actorID {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "not your story"})
-		return
-	}
-	status := toStr(story["status"])
-	if !isEditableStoryStatus(status) && !storyHasUnsubmittedFilings(story) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "media links can only be fetched while a platform is still awaiting submission"})
-		return
-	}
-
-	if body, _, err := s.doRest(ctx, "story_download_jobs", url.Values{
-		"select":     {"*"},
-		"story_id":   {"eq." + storyID},
-		"source_url": {"eq." + sourceURL},
-		"status":     {"in.(queued,downloading)"},
-		"limit":      {"1"},
-	}); err == nil {
-		var existing []map[string]any
-		if json.Unmarshal(body, &existing) == nil && len(existing) > 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"job": existing[0]})
-			return
-		}
-	}
-
-	job := map[string]any{
-		"id":          newUUID(),
-		"story_id":    storyID,
-		"reporter_id": actorID,
-		"source_url":  sourceURL,
-		"provider":    detectStoryProvider(sourceURL),
-		"status":      "queued",
-		"attempts":    0,
-	}
-	if err := s.restPostRow(ctx, "story_download_jobs", job); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-		return
-	}
-	log.Printf("[story-download] queued job=%s story=%s provider=%s source=%s", job["id"], storyID, job["provider"], sourceURL)
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+	writeJSON(w, code, map[string]any{"job": job})
 }
 
 func (s *server) handleListStoryDownloads(w http.ResponseWriter, r *http.Request) {

@@ -55,3 +55,13 @@ func TestFormatWhatsAppPitchPickerAndOptions(t *testing.T) {
 		t.Fatalf("unexpected parsed options: %+v", parsed)
 	}
 }
+
+func TestExtractWhatsAppMediaURLs(t *testing.T) {
+	urls := extractWhatsAppMediaURLs("Here is the clip: https://drive.google.com/file/d/abc123/view?usp=sharing, thanks!")
+	if len(urls) != 1 || urls[0] != "https://drive.google.com/file/d/abc123/view?usp=sharing" {
+		t.Fatalf("unexpected urls: %+v", urls)
+	}
+	if got := extractWhatsAppMediaURLs("DONE"); len(got) != 0 {
+		t.Fatalf("expected no urls for plain text, got %+v", got)
+	}
+}

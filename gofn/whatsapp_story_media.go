@@ -182,8 +182,15 @@ func (s *server) handleWhatsAppStoryMedia(ctx context.Context, data map[string]a
 	}
 	reporterID := toStr(reporter["id"])
 	session := s.getWhatsAppStorySession(ctx, reporterID)
-	if session == nil || toStr(session["step"]) != "media" {
+	step := ""
+	if session != nil {
+		step = toStr(session["step"])
+	}
+	if session == nil || (step != "media" && step != "confirm") {
 		return false
+	}
+	if step == "confirm" {
+		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "media"})
 	}
 	sourceID := strings.TrimSpace(toStr(data["id"]))
 	if sourceID == "" {
