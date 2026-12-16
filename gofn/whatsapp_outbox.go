@@ -390,7 +390,11 @@ func (s *server) queuePitchStatusWhatsApp(pitch map[string]any, status, reason, 
 		if strings.TrimSpace(reason) != "" {
 			fmt.Fprintf(&text, "\nReason:\n%s\n", truncateWhatsAppText(reason, 500))
 		}
-		fmt.Fprintf(&text, "\nOpen: %s\n\nReply STOP to stop WhatsApp alerts.", link)
+		if status == "approved" || status == "assigned" || status == "accepted" {
+			fmt.Fprintf(&text, "\nReply FILE to start this story on WhatsApp.\nOpen: %s\n\nReply STOP to stop WhatsApp alerts.", link)
+		} else {
+			fmt.Fprintf(&text, "\nOpen: %s\n\nReply STOP to stop WhatsApp alerts.", link)
+		}
 		sum := sha1.Sum([]byte(reason))
 		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, toStr(reporter["phone"]), "pitch_status", text.String(), fmt.Sprintf("pitch-status:%s:%s:%s:%x", toStr(pitch["id"]), status, actorID, sum), map[string]any{
 			"pitch_id": toStr(pitch["id"]), "status": status,

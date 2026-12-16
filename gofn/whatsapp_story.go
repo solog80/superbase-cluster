@@ -8,14 +8,35 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 var whatsAppStoryCommand = regexp.MustCompile(`(?i)^\s*(?:@\s*|#)?story\b[:\-]?\s*`)
+var whatsAppFilePitchCommand = regexp.MustCompile(`(?i)^\s*(?:@\s*|#)?(?:file|start)\s*$`)
 
 func isWhatsAppStoryCommand(body string) bool {
 	return whatsAppStoryCommand.MatchString(strings.TrimSpace(body))
+}
+
+func isWhatsAppFilePitchCommand(body string) bool {
+	return whatsAppFilePitchCommand.MatchString(strings.TrimSpace(body))
+}
+
+func isConvertiblePitchStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "approved", "assigned", "accepted":
+		return true
+	default:
+		return false
+	}
+}
+
+type whatsAppPitchOption struct {
+	ID        string   `json:"id"`
+	Title     string   `json:"title"`
+	Platforms []string `json:"platforms"`
 }
 
 func whatsAppStorySessionMinutes() int {
@@ -49,7 +70,7 @@ func (s *server) getWhatsAppStorySession(ctx context.Context, reporterID string)
 	return session
 }
 
-func (s *server) upsertWhatsAppStorySession(ctx context.Context, reporterID, phone, chatID, step, title, storyDate string, platforms []string) error {
+func (s *server) upsertWhatsAppStorySession(ctx context.Context, reporterID, phone, chatID, step, title, storyDate string, platforms []string, extra map[string]any) error {
 	if platforms == nil {
 		platforms = []string{}
 	}
@@ -58,14 +79,20 @@ func (s *server) upsertWhatsAppStorySession(ctx context.Context, reporterID, pho
 	}
 	expires := time.Now().UTC().Add(time.Duration(whatsAppStorySessionMinutes()) * time.Minute).Format(time.RFC3339)
 	row := map[string]any{
-		"reporter_id": reporterID,
-		"phone":       phone,
-		"chat_id":     chatID,
-		"step":        step,
-		"title":       title,
-		"platforms":   platforms,
-		"story_date":  storyDate,
-		"expires_at":  expires,
+		"reporter_id":   reporterID,
+		"phone":         phone,
+		"chat_id":       chatID,
+		"step":          step,
+		"title":         title,
+		"platforms":     platforms,
+		"story_date":    storyDate,
+		"story_id":      nil,
+		"pitch_id":      nil,
+		"pitch_options": []whatsAppPitchOption{},
+		"expires_at":    expires,
+	}
+	for k, v := range extra {
+		row[k] = v
 	}
 	existing, _, err := s.doRest(ctx, "whatsapp_story_sessions", url.Values{
 		"select":      {"reporter_id"},
@@ -110,6 +137,197 @@ func (s *server) sendWhatsAppStoryPrompt(ctx context.Context, reporterID, phone,
 		"story-flow:"+sourceID+":"+step, map[string]any{"step": step, "source": "whatsapp"})
 }
 
+func (s *server) quotedPitchFromWhatsApp(ctx context.Context, data map[string]any) (map[string]any, error) {
+	quoted, ok := data["quotedMessage"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("no quoted message")
+	}
+	id := strings.TrimSpace(toStr(quoted["id"]))
+	if id == "" {
+		id = strings.TrimSpace(toStr(quoted["messageId"]))
+	}
+	if id == "" {
+		return nil, fmt.Errorf("no quoted message id")
+	}
+	body, _, err := s.doRest(ctx, "whatsapp_outbox", url.Values{
+		"select":              {"payload"},
+		"provider_message_id": {"eq." + id},
+		"template_key":        {"in.(pitch_status,pitch_created,pitch_assigned)"},
+		"limit":               {"1"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var rows []map[string]any
+	if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
+		return nil, fmt.Errorf("quoted message is not a pitch alert")
+	}
+	payload, _ := rows[0]["payload"].(map[string]any)
+	pitchID := strings.TrimSpace(toStr(payload["pitch_id"]))
+	if pitchID == "" {
+		return nil, fmt.Errorf("quoted pitch id missing")
+	}
+	return s.pitchByID(ctx, pitchID)
+}
+
+func (s *server) listConvertiblePitchesForReporter(ctx context.Context, reporterID string) []map[string]any {
+	body, _, err := s.doRest(ctx, "pitches", url.Values{
+		"select":      {"id,title,summary,platforms,status,reporter_id,created_at"},
+		"reporter_id": {"eq." + reporterID},
+		"status":      {"in.(approved,assigned,accepted)"},
+		"order":       {"created_at.desc"},
+		"limit":       {"5"},
+	})
+	if err != nil {
+		return nil
+	}
+	var rows []map[string]any
+	if json.Unmarshal(body, &rows) != nil {
+		return nil
+	}
+	return rows
+}
+
+func formatWhatsAppPitchPicker(options []whatsAppPitchOption, includeHeader bool) string {
+	var b strings.Builder
+	if includeHeader {
+		b.WriteString("Salt Media News Desk\n\n")
+	}
+	b.WriteString("Which story are you filing?\n\n")
+	for i, opt := range options {
+		labels := make([]string, 0, len(opt.Platforms))
+		for _, p := range opt.Platforms {
+			labels = append(labels, pitchPlatformLabel(p))
+		}
+		if len(labels) > 0 {
+			fmt.Fprintf(&b, "%d. %s (%s)\n", i+1, truncateWhatsAppText(opt.Title, 110), strings.Join(labels, ", "))
+		} else {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, truncateWhatsAppText(opt.Title, 110))
+		}
+	}
+	b.WriteString("0. New story (not from a pitch)\n\nReply with a number, or CANCEL to stop.")
+	return b.String()
+}
+
+func (s *server) startWhatsAppStoryPitchPicker(ctx context.Context, reporter map[string]any, phone, chatID, sourceID string, pitches []map[string]any) bool {
+	reporterID := toStr(reporter["id"])
+	options := make([]whatsAppPitchOption, 0, len(pitches))
+	for _, p := range pitches {
+		id := strings.TrimSpace(toStr(p["id"]))
+		if id == "" {
+			continue
+		}
+		options = append(options, whatsAppPitchOption{
+			ID:        id,
+			Title:     strings.TrimSpace(toStr(p["title"])),
+			Platforms: parseWhatsAppPlatforms(strings.Join(toStringSlice(p["platforms"]), ",")),
+		})
+	}
+	if len(options) == 0 {
+		return s.startWhatsAppStoryFlow(ctx, reporter, phone, chatID, sourceID, "")
+	}
+	if err := s.upsertWhatsAppStorySession(ctx, reporterID, phone, chatID, "pitch", "", todayEAT(), nil, map[string]any{
+		"pitch_options": options,
+	}); err != nil {
+		log.Printf("[whatsapp-story] pitch picker start failed reporter=%s: %v", reporterID, err)
+		return true
+	}
+	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+		formatWhatsAppPitchPicker(options, true),
+		"story-flow:"+sourceID+":pitch", map[string]any{"step": "pitch", "source": "whatsapp"})
+	return true
+}
+
+func (s *server) startWhatsAppStoryFromPitch(ctx context.Context, reporter map[string]any, phone, chatID, sourceID string, pitch map[string]any, allowExistingPicker bool) bool {
+	reporterID := toStr(reporter["id"])
+	if !allowExistingPicker {
+		if existing := s.getWhatsAppStorySession(ctx, reporterID); existing != nil {
+			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+				"You already have a story in progress.\n\nReply CANCEL to start over.",
+				"story-flow-busy:"+sourceID, map[string]any{"step": "busy"})
+			return true
+		}
+	}
+	if toStr(pitch["reporter_id"]) != reporterID {
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			"That pitch is assigned to another reporter.",
+			"story-flow-pitch-owner:"+sourceID, map[string]any{"step": "pitch"})
+		return true
+	}
+	st := strings.ToLower(strings.TrimSpace(toStr(pitch["status"])))
+	if !isConvertiblePitchStatus(st) {
+		msg := "That pitch has not been approved for a story yet."
+		if st == "converted" {
+			msg = "That pitch has already been converted to a story."
+		}
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			msg, "story-flow-pitch-status:"+sourceID, map[string]any{"step": "pitch"})
+		return true
+	}
+
+	pitchID := strings.TrimSpace(toStr(pitch["id"]))
+	title := truncateWhatsAppText(strings.TrimSpace(toStr(pitch["title"])), 300)
+	summary := strings.TrimSpace(toStr(pitch["summary"]))
+	platforms := parseWhatsAppPlatforms(strings.Join(toStringSlice(pitch["platforms"]), ","))
+	storyDate := todayEAT()
+
+	if len(platforms) == 0 {
+		if err := s.upsertWhatsAppStorySession(ctx, reporterID, phone, chatID, "platforms", title, storyDate, nil, map[string]any{
+			"pitch_id": pitchID,
+		}); err != nil {
+			log.Printf("[whatsapp-story] pitch session start failed reporter=%s: %v", reporterID, err)
+			return true
+		}
+		var b strings.Builder
+		if !allowExistingPicker {
+			b.WriteString("Salt Media News Desk\n\n")
+		}
+		fmt.Fprintf(&b, "Starting story from pitch: %s\n\nWhich platforms?\nReply with TV, Radio, Website, Social, Live TV or Live Radio.\n\nReply CANCEL to stop.", truncateWhatsAppText(title, 160))
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			b.String(), "story-flow:"+sourceID+":platforms", map[string]any{"step": "platforms", "pitch_id": pitchID, "source": "whatsapp"})
+		return true
+	}
+
+	id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, summary, storyDate, platforms)
+	if err != nil {
+		log.Printf("[whatsapp-story] pitch draft failed reporter=%s pitch=%s: %v", reporterID, pitchID, err)
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			"Could not create the story draft. Please try again.",
+			"story-flow-draft-error:"+sourceID, map[string]any{"step": "pitch"})
+		return true
+	}
+	next := firstStoryContentStep(platforms)
+	if err := s.upsertWhatsAppStorySession(ctx, reporterID, phone, chatID, next, title, storyDate, platforms, map[string]any{
+		"story_id": id,
+		"pitch_id": pitchID,
+	}); err != nil {
+		log.Printf("[whatsapp-story] pitch session save failed reporter=%s: %v", reporterID, err)
+		return true
+	}
+	labels := make([]string, 0, len(platforms))
+	for _, p := range platforms {
+		labels = append(labels, pitchPlatformLabel(p))
+	}
+	var stepPrompt string
+	switch next {
+	case "script":
+		stepPrompt = "Send the script for TV/Radio/Social."
+	case "article":
+		stepPrompt = "Send the Website article."
+	default:
+		stepPrompt = "Send images, videos or audio files.\nYou can send several. Reply DONE when finished, or SAVE to keep the draft."
+	}
+	var b strings.Builder
+	if !allowExistingPicker {
+		b.WriteString("Salt Media News Desk\n\n")
+	}
+	fmt.Fprintf(&b, "Starting story from pitch: %s\nPlatforms: %s\n\n%s\n\nReply CANCEL to stop.",
+		truncateWhatsAppText(title, 160), strings.Join(labels, ", "), stepPrompt)
+	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+		b.String(), "story-flow:"+sourceID+":"+next, map[string]any{"step": next, "pitch_id": pitchID, "story_id": id, "source": "whatsapp"})
+	return true
+}
+
 func (s *server) startWhatsAppStoryFlow(ctx context.Context, reporter map[string]any, phone, chatID, sourceID, seedTitle string) bool {
 	reporterID := toStr(reporter["id"])
 	if existing := s.getWhatsAppStorySession(ctx, reporterID); existing != nil {
@@ -123,7 +341,7 @@ func (s *server) startWhatsAppStoryFlow(ctx context.Context, reporter map[string
 	if title != "" {
 		step = "platforms"
 	}
-	if err := s.upsertWhatsAppStorySession(ctx, reporterID, phone, chatID, step, title, todayEAT(), nil); err != nil {
+	if err := s.upsertWhatsAppStorySession(ctx, reporterID, phone, chatID, step, title, todayEAT(), nil, nil); err != nil {
 		log.Printf("[whatsapp-story] session start failed reporter=%s: %v", reporterID, err)
 		return true
 	}
@@ -213,11 +431,43 @@ func (s *server) handleWhatsAppStory(ctx context.Context, data map[string]any, i
 			return true
 		}
 		seed := strings.TrimSpace(whatsAppStoryCommand.ReplaceAllString(body, ""))
+		if seed == "" {
+			if quotedPitch, qerr := s.quotedPitchFromWhatsApp(ctx, data); qerr == nil && quotedPitch != nil {
+				return s.startWhatsAppStoryFromPitch(ctx, reporter, replyPhone, chatID, sourceID, quotedPitch, false)
+			}
+			if existing := s.getWhatsAppStorySession(ctx, reporterID); existing == nil {
+				if openPitches := s.listConvertiblePitchesForReporter(ctx, reporterID); len(openPitches) > 0 {
+					return s.startWhatsAppStoryPitchPicker(ctx, reporter, replyPhone, chatID, sourceID, openPitches)
+				}
+			}
+		}
 		return s.startWhatsAppStoryFlow(ctx, reporter, replyPhone, chatID, sourceID, seed)
 	}
 	session := s.getWhatsAppStorySession(ctx, reporterID)
 	if session == nil {
-		return false
+		if !isWhatsAppFilePitchCommand(body) {
+			return false
+		}
+		if s.getWhatsAppPitchSession(ctx, reporterID) != nil {
+			return false
+		}
+		if !s.claimWhatsAppInbound(ctx, sourceID, reporterID) {
+			return true
+		}
+		if quotedPitch, qerr := s.quotedPitchFromWhatsApp(ctx, data); qerr == nil && quotedPitch != nil {
+			return s.startWhatsAppStoryFromPitch(ctx, reporter, replyPhone, chatID, sourceID, quotedPitch, false)
+		}
+		openPitches := s.listConvertiblePitchesForReporter(ctx, reporterID)
+		if len(openPitches) == 1 {
+			return s.startWhatsAppStoryFromPitch(ctx, reporter, replyPhone, chatID, sourceID, openPitches[0], false)
+		}
+		if len(openPitches) > 1 {
+			return s.startWhatsAppStoryPitchPicker(ctx, reporter, replyPhone, chatID, sourceID, openPitches)
+		}
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, replyPhone, "story_flow",
+			"You have no approved or assigned pitches to convert right now.\n\nSend @story to file a new story.",
+			"story-flow-no-pitch:"+sourceID, map[string]any{"step": "pitch"})
+		return true
 	}
 	if !s.claimWhatsAppInbound(ctx, sourceID, reporterID) {
 		return true
@@ -257,6 +507,36 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 		storyDate = todayEAT()
 	}
 	switch step {
+	case "pitch":
+		rawChoice := strings.TrimSpace(text)
+		if rawChoice == "0" || strings.EqualFold(rawChoice, "new") {
+			_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{
+				"step":          "title",
+				"pitch_id":      nil,
+				"pitch_options": []whatsAppPitchOption{},
+			})
+			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+				"What is the story title?\n\nReply CANCEL to stop.",
+				"story-flow:"+sourceID+":title", map[string]any{"step": "title", "source": "whatsapp"})
+			return true
+		}
+		options := parseWhatsAppPitchOptions(session["pitch_options"])
+		idx, err := strconv.Atoi(rawChoice)
+		if err != nil || idx < 1 || idx > len(options) {
+			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+				formatWhatsAppPitchPicker(options, false),
+				"story-flow-pitch-retry:"+sourceID, map[string]any{"step": "pitch"})
+			return true
+		}
+		chosen := options[idx-1]
+		pitch, perr := s.pitchByID(ctx, chosen.ID)
+		if perr != nil {
+			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+				"That pitch is no longer available. Reply with another number, 0 for a new story, or CANCEL.",
+				"story-flow-pitch-missing:"+sourceID, map[string]any{"step": "pitch"})
+			return true
+		}
+		return s.startWhatsAppStoryFromPitch(ctx, reporter, phone, chatID, sourceID, pitch, true)
 	case "title":
 		title = truncateWhatsAppText(strings.TrimSpace(text), 300)
 		if title == "" {
@@ -271,7 +551,13 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 			s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "platforms", title)
 			return true
 		}
-		id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, storyDate, platforms)
+		summary := ""
+		if pitchID := strings.TrimSpace(toStr(session["pitch_id"])); pitchID != "" {
+			if p, err := s.pitchByID(ctx, pitchID); err == nil {
+				summary = strings.TrimSpace(toStr(p["summary"]))
+			}
+		}
+		id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, summary, storyDate, platforms)
 		if err != nil {
 			log.Printf("[whatsapp-story] draft failed reporter=%s: %v", reporterID, err)
 			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
@@ -334,6 +620,7 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow", err.Error(), "story-flow-submit-error:"+sourceID, map[string]any{"step": "confirm"})
 				return true
 			}
+			s.finalizeWhatsAppStoryPitch(ctx, session, storyID, reporterID)
 			_ = s.restDelete(ctx, "whatsapp_story_sessions", "reporter_id=eq."+url.QueryEscape(reporterID))
 			link := strings.TrimSuffix(getenv("STORIES_APP_URL", "https://admin.saltmedia.ug"), "/") + "/stories/" + storyID
 			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
@@ -362,9 +649,40 @@ func (s *server) sendStorySubmitPrompt(ctx context.Context, reporterID, phone, s
 		"story-flow-confirm:"+storyID, map[string]any{"step": "confirm", "story_id": storyID})
 }
 
+func parseWhatsAppPitchOptions(raw any) []whatsAppPitchOption {
+	if raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var out []whatsAppPitchOption
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *server) finalizeWhatsAppStoryPitch(ctx context.Context, session map[string]any, storyID, actorID string) {
+	pitchID := strings.TrimSpace(toStr(session["pitch_id"]))
+	if pitchID == "" || storyID == "" {
+		return
+	}
+	pitch, err := s.pitchByID(ctx, pitchID)
+	if err != nil {
+		return
+	}
+	if toStr(pitch["reporter_id"]) != actorID || !isConvertiblePitchStatus(toStr(pitch["status"])) {
+		return
+	}
+	s.linkPitchToStory(ctx, pitch, storyID, actorID)
+}
+
 func (s *server) saveWhatsAppStory(ctx context.Context, reporter map[string]any, session map[string]any, phone, sourceID string) {
 	reporterID := toStr(reporter["id"])
 	storyID := toStr(session["story_id"])
+	s.finalizeWhatsAppStoryPitch(ctx, session, storyID, reporterID)
 	_ = s.restDelete(ctx, "whatsapp_story_sessions", "reporter_id=eq."+url.QueryEscape(reporterID))
 	link := strings.TrimSuffix(getenv("STORIES_APP_URL", "https://admin.saltmedia.ug"), "/") + "/stories/" + storyID
 	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
@@ -398,7 +716,7 @@ func (s *server) cancelWhatsAppStory(ctx context.Context, reporter map[string]an
 		"Story cancelled.", "story-flow-cancelled:"+sourceID, map[string]any{"step": "cancelled"})
 }
 
-func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, storyDate string, platforms []string) (string, error) {
+func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, summary, storyDate string, platforms []string) (string, error) {
 	reporter, err := s.fetchReporter(ctx, actorID)
 	if err != nil {
 		if e := s.ensureReporterRow(ctx, actorID, "", "reporter"); e != nil {
@@ -415,7 +733,7 @@ func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, s
 		"id":               storyID,
 		"reporter_id":      actorID,
 		"title":            title,
-		"summary":          "",
+		"summary":          summary,
 		"script_html":      "",
 		"web_article_html": "",
 		"story_date":       storyDate,
