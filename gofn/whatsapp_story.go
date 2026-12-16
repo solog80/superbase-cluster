@@ -986,5 +986,6 @@ func (s *server) submitWhatsAppStory(ctx context.Context, actorID, storyID strin
 	}
 	s.queueStorySubmittedEmail(storyID, actorID, toStr(story["title"]), toStr(story["story_date"]), toStr(story["summary"]), submitPlatforms)
 	s.queueStorySubmittedWhatsApp(storyID, actorID, toStr(story["title"]), toStr(story["story_date"]), toStr(story["summary"]), submitPlatforms)
+	s.emitEditorialEvent("story", storyID, "submitted")
 	return nil
 }

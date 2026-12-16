@@ -265,7 +265,7 @@ func (s *server) handleWhatsAppPitchReview(ctx context.Context, data map[string]
 func (s *server) reviewPitchFromWhatsApp(ctx context.Context, actorID string, pitch map[string]any, action, reason string) (string, error) {
 	status := toStr(pitch["status"])
 	if status != "pending" && status != "changes_requested" {
-		return "", fmt.Errorf("This pitch is already %s.", status)
+		return "", fmt.Errorf("%s", s.alreadyReviewedPitchMessage(ctx, pitch))
 	}
 	if toStr(pitch["created_by"]) == actorID || toStr(pitch["reporter_id"]) == actorID {
 		return "", fmt.Errorf("You can't approve or deny your own pitch. Another admin or editor must review it.")
@@ -289,6 +289,8 @@ func (s *server) reviewPitchFromWhatsApp(ctx context.Context, actorID string, pi
 	s.recordStoryAudit(ctx, "pitch", toStr(pitch["id"]), action+"d", actorID, status, next, reason, nil)
 	s.queuePitchStatusEmail(pitch, next, reason, actorID)
 	s.queuePitchStatusWhatsApp(pitch, next, reason, actorID)
+	s.syncPitchReviewWhatsAppAlerts(toStr(pitch["id"]), next, reason, actorID)
+	s.emitEditorialEvent("pitch", toStr(pitch["id"]), next)
 	s.clearWhatsAppPitchReviewSession(ctx, actorID)
 	log.Printf("[whatsapp-pitch-review] %s pitch=%s by=%s", next, toStr(pitch["id"]), actorID)
 	return next, nil

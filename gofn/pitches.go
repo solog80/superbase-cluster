@@ -203,6 +203,7 @@ func (s *server) handleCreatePitch(w http.ResponseWriter, r *http.Request) {
 		"reporter_id": reporterID,
 		"platforms":   platforms,
 	})
+	s.emitEditorialEvent("pitch", toStr(row["id"]), "created")
 	s.queuePitchCreatedEmail(
 		actorID,
 		reporterID,
@@ -313,6 +314,7 @@ func (s *server) handleUpdatePitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordStoryAudit(ctx, "pitch", in.ID, "updated", actorID, toStr(existing["status"]), toStr(patch["status"]), "", nil)
+	s.emitEditorialEvent("pitch", in.ID, "updated")
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
@@ -354,7 +356,7 @@ func (s *server) handlePitchAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status != "pending" && status != "changes_requested" {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "pitch is not awaiting review"})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": s.alreadyReviewedPitchMessage(ctx, pitch)})
 			return
 		}
 		reason := strings.TrimSpace(in.Reason)
@@ -378,6 +380,8 @@ func (s *server) handlePitchAction(w http.ResponseWriter, r *http.Request) {
 		s.recordStoryAudit(ctx, "pitch", in.ID, in.Action+"d", actorID, status, next, reason, nil)
 		s.queuePitchStatusEmail(pitch, next, reason, actorID)
 		s.queuePitchStatusWhatsApp(pitch, next, reason, actorID)
+		s.syncPitchReviewWhatsAppAlerts(in.ID, next, reason, actorID)
+		s.emitEditorialEvent("pitch", in.ID, next)
 	case "resubmit":
 		if role != "reporter" || !owner {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "not your pitch"})
@@ -397,6 +401,7 @@ func (s *server) handlePitchAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.recordStoryAudit(ctx, "pitch", in.ID, "resubmitted", actorID, status, "pending", "", nil)
+		s.emitEditorialEvent("pitch", in.ID, "resubmitted")
 		platforms := make([]string, 0)
 		if raw, ok := pitch["platforms"].([]any); ok {
 			for _, p := range raw {
@@ -443,6 +448,7 @@ func (s *server) handlePitchAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.recordStoryAudit(ctx, "pitch", in.ID, "cancelled", actorID, status, "cancelled", "", nil)
+		s.emitEditorialEvent("pitch", in.ID, "cancelled")
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unknown action"})
 		return
@@ -469,4 +475,5 @@ func (s *server) linkPitchToStory(ctx context.Context, pitch map[string]any, sto
 	s.recordStoryAudit(ctx, "pitch", pitchID, "converted", actorID, toStr(pitch["status"]), "converted", "", map[string]any{
 		"story_id": storyID,
 	})
+	s.emitEditorialEvent("pitch", pitchID, "converted")
 }

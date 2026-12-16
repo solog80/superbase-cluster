@@ -414,6 +414,8 @@ func (s *server) handleReviewFiling(w http.ResponseWriter, r *http.Request) {
 			toStr(story["title"]),
 			toStr(story["story_date"]),
 		)
+		s.syncStoryReviewWhatsAppAlerts(storyID, actorID, toStr(filing["platform"]), toStr(patch["status"]), in.Note)
+		s.emitEditorialEvent("story", storyID, toStr(patch["status"]))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -462,7 +464,7 @@ func (s *server) handleListAuditQueue(w http.ResponseWriter, r *http.Request) {
 	vals := url.Values{
 		"select": {"id,reporter_id,title,story_date,program,status,submitted_at," +
 			"reporters(full_name,email)," +
-			"story_filings(id,platform,weight,status,submitted_at,review_note,reviewed_at,review_reason_code,rejection_state,second_reviewed_at,review_escalated_at)," +
+			"story_filings(id,platform,weight,status,submitted_at,review_note,reviewed_by,reviewed_at,review_reason_code,rejection_state,second_reviewer_id,second_reviewed_at,review_escalated_at)," +
 			"story_media(id,kind,status,mime_type)"},
 		"story_date": {"eq." + date},
 		"status":     {"in.(" + strings.Join(clean, ",") + ")"},
@@ -487,6 +489,7 @@ func (s *server) handleListAuditQueue(w http.ResponseWriter, r *http.Request) {
 		rows = []map[string]any{}
 	}
 	s.attachReporterAvatars(ctx, rows)
+	s.attachFilingReviewers(ctx, rows)
 	writeJSON(w, http.StatusOK, map[string]any{"date": date, "stories": rows})
 }
 
@@ -819,6 +822,9 @@ func (s *server) attachFilingReviewers(ctx context.Context, stories []map[string
 			if id := strings.TrimSpace(toStr(f["reviewed_by"])); id != "" {
 				ids[id] = true
 			}
+			if id := strings.TrimSpace(toStr(f["second_reviewer_id"])); id != "" {
+				ids[id] = true
+			}
 		}
 	}
 	if len(ids) == 0 {
@@ -854,6 +860,9 @@ func (s *server) attachFilingReviewers(ctx context.Context, stories []map[string
 			if l, ok := labels[toStr(f["reviewed_by"])]; ok {
 				f["reviewed_by_name"] = l.name
 				f["reviewed_by_email"] = l.email
+			}
+			if l, ok := labels[toStr(f["second_reviewer_id"])]; ok {
+				f["second_reviewer_name"] = l.name
 			}
 		}
 	}

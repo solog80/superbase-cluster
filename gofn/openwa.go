@@ -184,6 +184,116 @@ func (c *openWAClient) editText(ctx context.Context, phone, messageID, text stri
 	return nil
 }
 
+func (c *openWAClient) reactMessage(ctx context.Context, phone, messageID, emoji string) error {
+	phone, ok := normalizeWhatsAppPhone(phone)
+	if !ok {
+		return &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+	}
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return &openWAError{Status: http.StatusBadRequest, Message: "messageId is required"}
+	}
+	if c.dryRun {
+		log.Printf("[whatsapp] dry-run react to=%s id=%s emoji=%q", maskPhone(phone), messageID, emoji)
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"chatId":    phone + "@c.us",
+		"messageId": messageID,
+		"emoji":     emoji,
+	})
+	u := c.baseURL + "/sessions/" + url.PathEscape(c.sessionID) + "/messages/react"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", c.apiKey)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		out := map[string]any{}
+		_ = json.Unmarshal(body, &out)
+		msg := toStr(out["message"])
+		if msg == "" {
+			msg = toStr(out["error"])
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		code := toStr(out["code"])
+		retry := time.Duration(0)
+		if sec := toFloat(out["retryAfterSeconds"]); sec > 0 {
+			retry = time.Duration(sec) * time.Second
+		}
+		return &openWAError{Status: resp.StatusCode, Code: code, Message: truncateWhatsAppText(msg, 500), RetryAfter: retry}
+	}
+	return nil
+}
+
+func (c *openWAClient) replyText(ctx context.Context, phone, quotedMessageID, text string) (string, error) {
+	phone, ok := normalizeWhatsAppPhone(phone)
+	if !ok {
+		return "", &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+	}
+	quotedMessageID = strings.TrimSpace(quotedMessageID)
+	text = strings.TrimSpace(text)
+	if quotedMessageID == "" || text == "" {
+		return "", &openWAError{Status: http.StatusBadRequest, Message: "quotedMessageId and text are required"}
+	}
+	if r := []rune(text); len(r) > 4096 {
+		text = string(r[:4096])
+	}
+	if c.dryRun {
+		log.Printf("[whatsapp] dry-run reply to=%s quote=%s text=%q", maskPhone(phone), quotedMessageID, truncateWhatsAppText(text, 160))
+		return "dry-run", nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"chatId":          phone + "@c.us",
+		"quotedMessageId": quotedMessageID,
+		"text":            text,
+	})
+	u := c.baseURL + "/sessions/" + url.PathEscape(c.sessionID) + "/messages/reply"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", c.apiKey)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		out := map[string]any{}
+		_ = json.Unmarshal(body, &out)
+		msg := toStr(out["message"])
+		if msg == "" {
+			msg = toStr(out["error"])
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		code := toStr(out["code"])
+		retry := time.Duration(0)
+		if sec := toFloat(out["retryAfterSeconds"]); sec > 0 {
+			retry = time.Duration(sec) * time.Second
+		}
+		return "", &openWAError{Status: resp.StatusCode, Code: code, Message: truncateWhatsAppText(msg, 500), RetryAfter: retry}
+	}
+	var out struct {
+		MessageID string `json:"messageId"`
+	}
+	_ = json.Unmarshal(body, &out)
+	return strings.TrimSpace(out.MessageID), nil
+}
+
 func (c *openWAClient) sendContact(ctx context.Context, phone, contactName, contactNumber, idempotencyKey string) (string, error) {
 	phone, ok := normalizeWhatsAppPhone(phone)
 	if !ok {

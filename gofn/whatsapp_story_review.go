@@ -444,7 +444,7 @@ func (s *server) reviewStoryFromWhatsApp(ctx context.Context, actorID, storyID, 
 	}
 	status := toStr(story["status"])
 	if status == "verified" || status == "rejected" || status == "not_aired" {
-		return "", fmt.Errorf("This story is already %s.", status)
+		return "", fmt.Errorf("%s", s.alreadyReviewedStoryMessage(ctx, story))
 	}
 	if status == "draft" || status == "withdrawn" {
 		return "", fmt.Errorf("This story is not awaiting review.")
@@ -476,7 +476,7 @@ func (s *server) reviewStoryFromWhatsApp(ctx context.Context, actorID, storyID, 
 		}
 	}
 	if len(pending) == 0 {
-		return "", fmt.Errorf("This story has no filings awaiting review.")
+		return "", fmt.Errorf("%s", s.alreadyReviewedStoryMessage(ctx, story))
 	}
 	if len(filingIDs) > 0 {
 		wanted := map[string]bool{}
@@ -545,6 +545,12 @@ func (s *server) reviewStoryFromWhatsApp(ctx context.Context, actorID, storyID, 
 	}
 	s.recomputeStoryStatus(ctx, storyID)
 	s.markPayoutStatementsStale(ctx, reporterID, storyDate)
+	latestPlatform := ""
+	if len(pending) == 1 {
+		latestPlatform = toStr(pending[0]["platform"])
+	}
+	s.syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform, nextStatus, reviewReason)
+	s.emitEditorialEvent("story", storyID, nextStatus)
 	s.clearWhatsAppStoryReviewSession(ctx, actorID)
 	log.Printf("[whatsapp-story-review] %s story=%s by=%s", nextStatus, storyID, actorID)
 	return toStr(story["title"]), nil

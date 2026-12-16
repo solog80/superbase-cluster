@@ -162,3 +162,68 @@ func TestWhatsAppProgressEditFlow(t *testing.T) {
 		t.Fatalf("unexpected final edit payload: %+v", edits[1])
 	}
 }
+
+func TestReviewAlertFormattingAndOpenWAActions(t *testing.T) {
+	orig := "Salt Media News Desk\n\nNew pitch: Road Works\nStatus: Pending\n\nOpen: https://admin.saltmedia.ug/pitches\n\nReply APPROVED or DENIED to review.\nReply STOP to stop WhatsApp alerts."
+	updated := formatReviewedPitchAlertBody(orig, "approved", "Solomon (Admin)", "", "19:22 EAT")
+	if strings.Contains(updated, "Reply APPROVED or DENIED") || !strings.Contains(updated, "Status: Approved") || !strings.Contains(updated, "✅ Approved by Solomon (Admin) · 19:22 EAT") {
+		t.Fatalf("unexpected pitch alert body:\n%s", updated)
+	}
+	// Re-formatting should not duplicate the Review status block.
+	updated2 := formatReviewedPitchAlertBody(updated, "rejected", "Jane (Editor)", "Duplicate", "19:25 EAT")
+	if strings.Count(updated2, "Review status:") != 1 || !strings.Contains(updated2, "❌ Denied by Jane (Editor)") {
+		t.Fatalf("unexpected re-formatted pitch alert body:\n%s", updated2)
+	}
+
+	lines, emoji, remaining := formatStoryFilingStatusLines([]map[string]any{
+		{"platform": "tv", "status": "verified", "submitted_at": "2026-12-16T10:00:00Z", "reviewed_by_name": "Solomon"},
+		{"platform": "radio", "status": "pending", "submitted_at": "2026-12-16T10:00:00Z"},
+	})
+	if emoji != "👀" || len(lines) != 2 || len(remaining) != 1 || remaining[0] != "Radio" {
+		t.Fatalf("unexpected partial story status: lines=%v emoji=%q remaining=%v", lines, emoji, remaining)
+	}
+	_, allEmoji, allRem := formatStoryFilingStatusLines([]map[string]any{
+		{"platform": "tv", "status": "verified", "submitted_at": "2026-12-16T10:00:00Z", "reviewed_by_name": "Solomon"},
+		{"platform": "radio", "status": "verified", "submitted_at": "2026-12-16T10:00:00Z", "reviewed_by_name": "Jane"},
+	})
+	if allEmoji != "✅" || len(allRem) != 0 {
+		t.Fatalf("expected ✅ and 0 remaining, got %q / %v", allEmoji, allRem)
+	}
+
+	var mu sync.Mutex
+	var gotReact, gotReply map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/sessions/news/messages/react":
+			gotReact = body
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/sessions/news/messages/reply":
+			gotReply = body
+			_, _ = w.Write([]byte(`{"messageId":"reply-1"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wa := &openWAClient{baseURL: srv.URL, apiKey: "k", sessionID: "news", client: srv.Client()}
+	if err := wa.reactMessage(context.Background(), "+256772000111", "alert-1", "✅"); err != nil {
+		t.Fatalf("reactMessage failed: %v", err)
+	}
+	replyID, err := wa.replyText(context.Background(), "+256772000111", "alert-1", "✅ Approved by Solomon (Admin)")
+	if err != nil || replyID != "reply-1" {
+		t.Fatalf("replyText failed: id=%q err=%v", replyID, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotReact["chatId"] != "256772000111@c.us" || gotReact["messageId"] != "alert-1" || gotReact["emoji"] != "✅" {
+		t.Fatalf("unexpected react payload: %+v", gotReact)
+	}
+	if gotReply["chatId"] != "256772000111@c.us" || gotReply["quotedMessageId"] != "alert-1" || gotReply["text"] != "✅ Approved by Solomon (Admin)" {
+		t.Fatalf("unexpected reply payload: %+v", gotReply)
+	}
+}
