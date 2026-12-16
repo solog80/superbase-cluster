@@ -97,7 +97,15 @@ func (s *server) processWhatsAppStoryMediaJob(ctx context.Context, job map[strin
 		s.failWhatsAppStoryMedia(ctx, jobID, mediaID, "storage key missing")
 		return
 	}
-	tmp, mimeFromOpenWA, size, err := s.wa.downloadMedia(ctx, chatID, messageID)
+	prog := s.getWhatsAppProgress("wa:" + mediaID)
+	kindHint := "media"
+	if k, ok := storyKindForMime(strings.TrimSpace(toStr(job["mimetype"]))); ok {
+		kindHint = whatsAppMediaKindLabel(k)
+	}
+	prog.update(ctx, fmt.Sprintf("⏳ Downloading %s from WhatsApp...", kindHint), true)
+	tmp, mimeFromOpenWA, size, err := s.wa.downloadMediaWithProgress(ctx, chatID, messageID, func(downloaded, total int64) {
+		prog.update(ctx, formatWhatsAppTransferStatus("Downloading "+kindHint+" from WhatsApp", downloaded, total), false)
+	})
 	if err != nil {
 		s.failWhatsAppStoryMedia(ctx, jobID, mediaID, err.Error())
 		return
@@ -115,6 +123,7 @@ func (s *server) processWhatsAppStoryMediaJob(ctx context.Context, job map[strin
 		s.failWhatsAppStoryMedia(ctx, jobID, mediaID, "unsupported media type "+mimeType)
 		return
 	}
+	kindLabel := whatsAppMediaKindLabel(kind)
 	if storyVideoNeedsMoov(mimeType) {
 		f, err := os.Open(tmp)
 		if err != nil {
@@ -129,7 +138,10 @@ func (s *server) processWhatsAppStoryMediaJob(ctx context.Context, job map[strin
 		}
 	}
 	_ = s.restPatch(ctx, "whatsapp_story_media_jobs", "id=eq."+url.QueryEscape(jobID), map[string]any{"status": "storing"})
-	provider, err := s.storeStoryObject(ctx, key, mimeType, []string{tmp}, size)
+	prog.update(ctx, fmt.Sprintf("⏳ Saving %s (%s) to newsroom storage...", kindLabel, formatWhatsAppBytes(size)), true)
+	provider, err := s.storeStoryObjectWithProgress(ctx, key, mimeType, []string{tmp}, size, func(uploaded, total int64) {
+		prog.update(ctx, formatWhatsAppTransferStatus("Saving "+kindLabel+" to storage", uploaded, total), false)
+	})
 	if err != nil {
 		s.failWhatsAppStoryMedia(ctx, jobID, mediaID, "storage failed: "+err.Error())
 		return
@@ -148,6 +160,12 @@ func (s *server) processWhatsAppStoryMediaJob(ctx context.Context, job map[strin
 		"status": "ready", "finished_at": time.Now().UTC().Format(time.RFC3339), "last_error": nil,
 	})
 	log.Printf("[whatsapp-story] media ready story=%s media=%s %s %d bytes via %s", storyID, mediaID, mimeType, size, provider)
+	if prog != nil {
+		prog.finish(ctx,
+			fmt.Sprintf("✅ %s attached (%s).\n\nSend more files/links, or reply DONE to review and submit.", kindLabel, formatWhatsAppBytes(size)),
+			"story-wa-media-ready:"+mediaID, map[string]any{"step": "media", "story_id": storyID, "media_id": mediaID})
+		s.clearWhatsAppProgress("wa:" + mediaID)
+	}
 }
 
 func (s *server) failWhatsAppStoryMedia(ctx context.Context, jobID, mediaID, message string) {
@@ -159,6 +177,12 @@ func (s *server) failWhatsAppStoryMedia(ctx context.Context, jobID, mediaID, mes
 		"status": "failed", "finished_at": time.Now().UTC().Format(time.RFC3339), "last_error": message,
 	})
 	log.Printf("[whatsapp-story] media failed job=%s media=%s: %s", jobID, mediaID, message)
+	if prog := s.getWhatsAppProgress("wa:" + mediaID); prog != nil {
+		prog.finish(ctx,
+			fmt.Sprintf("❌ Could not attach media (%s).\n\nTry sending it again or paste a public link.", truncateWhatsAppText(message, 200)),
+			"story-wa-media-failed:"+mediaID, map[string]any{"step": "media", "media_id": mediaID})
+		s.clearWhatsAppProgress("wa:" + mediaID)
+	}
 }
 
 func (s *server) handleWhatsAppStoryMedia(ctx context.Context, data map[string]any, idempotencyKey string) bool {
@@ -259,8 +283,14 @@ func (s *server) handleWhatsAppStoryMedia(ctx context.Context, data map[string]a
 	}
 	count := int(toFloat(session["media_count"])) + 1
 	_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"media_count": count})
-	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, toStr(reporter["phone"]), "story_flow",
-		fmt.Sprintf("Media received (%d). Processing… Send more or reply DONE when finished.", count),
-		"story-flow-media:"+sourceID, map[string]any{"step": "media", "media_id": mediaID})
+	reporterPhone := toStr(reporter["phone"])
+	kindLabel := whatsAppMediaKindLabel(kind)
+	if s.startWhatsAppProgress(ctx, "wa:"+mediaID, reporterID, storyID, reporterPhone,
+		fmt.Sprintf("⏳ %s received (%d) — starting upload...", kindLabel, count),
+		"story-flow-media:"+sourceID) == nil {
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, reporterPhone, "story_flow",
+			fmt.Sprintf("Media received (%d). Processing… Send more or reply DONE when finished.", count),
+			"story-flow-media:"+sourceID, map[string]any{"step": "media", "media_id": mediaID})
+	}
 	return true
 }

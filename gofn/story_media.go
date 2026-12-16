@@ -740,18 +740,46 @@ func storyStorageBucket() string {
 }
 
 func (s *server) storeStoryObject(ctx context.Context, key, mimeType string, paths []string, size int64) (string, error) {
+	return s.storeStoryObjectWithProgress(ctx, key, mimeType, paths, size, nil)
+}
+
+func (s *server) storeStoryObjectWithProgress(ctx context.Context, key, mimeType string, paths []string, size int64, onProgress func(int64, int64)) (string, error) {
 	if cfg := s.storyS3Config(); cfg != nil {
-		if err := s.s3PutObject(ctx, cfg, key, mimeType, paths, size); err != nil {
+		if err := s.s3PutObjectWithProgress(ctx, cfg, key, mimeType, paths, size, onProgress); err != nil {
 			return "", err
 		}
 		return "qnap_minio", nil
 	}
 	r := newMultiFileReader(paths)
 	defer r.Close()
-	if _, err := s.storageUploadReader(ctx, storyStorageBucket(), key, mimeType, r, size); err != nil {
+	var body io.Reader = r
+	if onProgress != nil {
+		body = &storyProgressReader{r: r, total: size, cb: onProgress}
+	}
+	if _, err := s.storageUploadReader(ctx, storyStorageBucket(), key, mimeType, body, size); err != nil {
 		return "", err
 	}
 	return "supabase", nil
+}
+
+type storyProgressReader struct {
+	r     io.Reader
+	n     int64
+	total int64
+	last  time.Time
+	cb    func(int64, int64)
+}
+
+func (p *storyProgressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.n += int64(n)
+		if p.cb != nil && (time.Since(p.last) >= 1500*time.Millisecond || (p.total > 0 && p.n >= p.total)) {
+			p.last = time.Now()
+			p.cb(p.n, p.total)
+		}
+	}
+	return n, err
 }
 
 // storageUploadReader streams an object into mesh Supabase Storage without
@@ -951,13 +979,21 @@ func (c *s3Config) signWith(req *http.Request, payloadHash string, extra map[str
 }
 
 func (s *server) s3PutObject(ctx context.Context, cfg *s3Config, key, mimeType string, paths []string, size int64) error {
+	return s.s3PutObjectWithProgress(ctx, cfg, key, mimeType, paths, size, nil)
+}
+
+func (s *server) s3PutObjectWithProgress(ctx context.Context, cfg *s3Config, key, mimeType string, paths []string, size int64, onProgress func(int64, int64)) error {
 	payloadHash, err := sha256HexFiles(paths)
 	if err != nil {
 		return err
 	}
 	r := newMultiFileReader(paths)
 	defer r.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, cfg.objectURL(key).String(), r)
+	var body io.Reader = r
+	if onProgress != nil {
+		body = &storyProgressReader{r: r, total: size, cb: onProgress}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, cfg.objectURL(key).String(), body)
 	if err != nil {
 		return err
 	}

@@ -958,9 +958,20 @@ func (s *server) downloadStoryFile(ctx context.Context, directURL, provider, tmp
 }
 
 func (s *server) runStoryDownload(ctx context.Context, job storyDownloadJob) error {
+	providerLabel := storyProviderLabel(job.Provider)
+	if providerLabel == "" {
+		providerLabel = "media"
+	}
+	prog := s.ensureWhatsAppProgressForStory(ctx, "dl:"+job.ID, job.ReporterID, job.StoryID,
+		fmt.Sprintf("⏳ Starting %s download...", providerLabel), "story-dl-start:"+job.ID)
+	prog.update(ctx, fmt.Sprintf("⏳ Resolving %s link...", providerLabel), true)
+
 	directURL, provider, err := s.resolveStoryMediaURL(ctx, job.SourceURL)
 	if err != nil {
 		return err
+	}
+	if lbl := storyProviderLabel(provider); lbl != "" {
+		providerLabel = lbl
 	}
 	tmpDir := filepath.Join(storyUploadRoot(), "downloads", job.ID)
 	if err := os.MkdirAll(tmpDir, 0750); err != nil {
@@ -969,7 +980,11 @@ func (s *server) runStoryDownload(ctx context.Context, job storyDownloadJob) err
 	defer os.RemoveAll(tmpDir)
 
 	reporter := &storyProgressReporter{ctx: ctx, s: s, jobID: job.ID}
-	mediaPath, filename, mimeType, size, err := s.downloadStoryFile(ctx, directURL, provider, tmpDir, reporter.update)
+	prog.update(ctx, fmt.Sprintf("⏳ Downloading from %s...", providerLabel), true)
+	mediaPath, filename, mimeType, size, err := s.downloadStoryFile(ctx, directURL, provider, tmpDir, func(downloaded, total int64) {
+		reporter.update(downloaded, total)
+		prog.update(ctx, formatWhatsAppTransferStatus("Downloading from "+providerLabel, downloaded, total), false)
+	})
 	if err != nil {
 		return err
 	}
@@ -977,8 +992,12 @@ func (s *server) runStoryDownload(ctx context.Context, job storyDownloadJob) err
 	if !ok {
 		return fmt.Errorf("downloaded file type %q is not supported (use mp4/mov/webm or mp3/wav/m4a/aac)", mimeType)
 	}
-	key := "stories/" + job.ReporterID + "/" + job.StoryID + "/" + job.ID + "/" + sanitizeStoryFilename(filename)
-	storageProvider, err := s.storeStoryObject(ctx, key, mimeType, []string{mediaPath}, size)
+	safeName := sanitizeStoryFilename(filename)
+	prog.update(ctx, fmt.Sprintf("⏳ Saving %s (%s) to newsroom storage...", safeName, formatWhatsAppBytes(size)), true)
+	key := "stories/" + job.ReporterID + "/" + job.StoryID + "/" + job.ID + "/" + safeName
+	storageProvider, err := s.storeStoryObjectWithProgress(ctx, key, mimeType, []string{mediaPath}, size, func(uploaded, total int64) {
+		prog.update(ctx, formatWhatsAppTransferStatus("Saving "+safeName+" to storage", uploaded, total), false)
+	})
 	if err != nil {
 		return err
 	}
@@ -995,7 +1014,7 @@ func (s *server) runStoryDownload(ctx context.Context, job storyDownloadJob) err
 		"status":            "ready",
 		"source_url":        job.SourceURL,
 		"source_provider":   provider,
-		"original_filename": sanitizeStoryFilename(filename),
+		"original_filename": safeName,
 	}
 	if err := s.restPostRow(ctx, "story_media", media); err != nil {
 		return err
@@ -1012,7 +1031,14 @@ func (s *server) runStoryDownload(ctx context.Context, job storyDownloadJob) err
 		return err
 	}
 	log.Printf("[story-download] ready job=%s story=%s media=%s type=%s bytes=%d via=%s source=%s", job.ID, job.StoryID, media["id"], mimeType, size, provider, job.SourceURL)
-	s.notifyWhatsAppStoryLinkStatus(ctx, job.ReporterID, job.StoryID, job.ID, kind, "")
+	doneMsg := fmt.Sprintf("✅ %s attached: %s (%s).\n\nSend more files/links, or reply DONE to review and submit.",
+		whatsAppMediaKindLabel(kind), safeName, formatWhatsAppBytes(size))
+	if prog != nil {
+		prog.finish(ctx, doneMsg, "story-link-ready:"+job.ID, map[string]any{"step": "media", "story_id": job.StoryID, "job_id": job.ID})
+		s.clearWhatsAppProgress("dl:" + job.ID)
+	} else {
+		s.notifyWhatsAppStoryLinkStatus(ctx, job.ReporterID, job.StoryID, job.ID, kind, "")
+	}
 	return nil
 }
 
@@ -1065,8 +1091,18 @@ func (s *server) processOneStoryDownload(ctx context.Context) bool {
 		}
 		_ = s.restPatch(ctx, "story_download_jobs", "id=eq."+url.QueryEscape(job.ID), upd)
 		log.Printf("[story-download] job=%s attempt=%d failed: %v", job.ID, attempts, err)
-		if attempts >= storyDownloadMaxTries {
-			s.notifyWhatsAppStoryLinkStatus(ctx, job.ReporterID, job.StoryID, job.ID, "", msg)
+		if attempts < storyDownloadMaxTries {
+			if prog := s.getWhatsAppProgress("dl:" + job.ID); prog != nil {
+				prog.update(ctx, fmt.Sprintf("⏳ Download interrupted — retrying (attempt %d/%d)...", attempts+1, storyDownloadMaxTries), true)
+			}
+		} else {
+			if prog := s.getWhatsAppProgress("dl:" + job.ID); prog != nil {
+				failText := fmt.Sprintf("❌ Could not download your media link (%s).\n\nCheck that the link is public and try another link, send the file directly, or reply SAVE to finish in the app.", truncateWhatsAppText(msg, 220))
+				prog.finish(ctx, failText, "story-link-failed:"+job.ID, map[string]any{"step": "media", "story_id": job.StoryID, "job_id": job.ID})
+				s.clearWhatsAppProgress("dl:" + job.ID)
+			} else {
+				s.notifyWhatsAppStoryLinkStatus(ctx, job.ReporterID, job.StoryID, job.ID, "", msg)
+			}
 		}
 	}
 	return true

@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -76,5 +81,84 @@ func TestDetectStoryProviderFromSmash(t *testing.T) {
 	}
 	if got := storyProviderLabel("fromsmash"); got != "Smash" {
 		t.Fatalf("expected Smash label, got %q", got)
+	}
+}
+
+func TestFormatWhatsAppProgress(t *testing.T) {
+	if got := formatWhatsAppProgressBar(0); got != "[░░░░░░░░░░] 0%" {
+		t.Fatalf("unexpected 0%% bar: %q", got)
+	}
+	if got := formatWhatsAppProgressBar(42); got != "[████░░░░░░] 42%" {
+		t.Fatalf("unexpected 42%% bar: %q", got)
+	}
+	if got := formatWhatsAppProgressBar(100); got != "[██████████] 100%" {
+		t.Fatalf("unexpected 100%% bar: %q", got)
+	}
+	status := formatWhatsAppTransferStatus("Downloading from Smash", 128<<20, 305<<20)
+	if !strings.Contains(status, "Downloading from Smash") || !strings.Contains(status, "128.0 MB / 305.0 MB") || !strings.Contains(status, "41%") {
+		t.Fatalf("unexpected status: %q", status)
+	}
+	unknown := formatWhatsAppTransferStatus("Downloading from Smash", 45<<20, 0)
+	if unknown != "⏳ Downloading from Smash... 45.0 MB" {
+		t.Fatalf("unexpected unknown-total status: %q", unknown)
+	}
+}
+
+func TestWhatsAppProgressEditFlow(t *testing.T) {
+	var mu sync.Mutex
+	var sends []map[string]any
+	var edits []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/sessions/news/messages/send-text":
+			sends = append(sends, body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"messageId":"msg-123"}`))
+		case "/sessions/news/messages/edit":
+			edits = append(edits, body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"messageId":"msg-123"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	s := &server{
+		wa: &openWAClient{
+			baseURL:   srv.URL,
+			apiKey:    "test-key",
+			sessionID: "news",
+			client:    srv.Client(),
+		},
+	}
+	ctx := context.Background()
+	p := s.startWhatsAppProgress(ctx, "dl:job1", "rep1", "story1", "+256791115727", "⏳ Smash link queued", "key-1")
+	if p == nil || p.messageID != "msg-123" {
+		t.Fatalf("expected progress tracker with msg-123, got %+v", p)
+	}
+	// Non-forced update right away should be throttled.
+	p.update(ctx, "⏳ Downloading... 10%", false)
+	// Forced stage transition should edit immediately.
+	p.update(ctx, "⏳ Saving to storage...", true)
+	// Finish should edit in place.
+	if !p.finish(ctx, "✅ Video attached!", "fallback-1", nil) {
+		t.Fatalf("expected finish to succeed")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 send, got %d", len(sends))
+	}
+	if len(edits) != 2 {
+		t.Fatalf("expected 2 edits (1 forced + 1 final, 1 throttled), got %d: %+v", len(edits), edits)
+	}
+	if edits[1]["chatId"] != "256791115727@c.us" || edits[1]["messageId"] != "msg-123" || edits[1]["body"] != "✅ Video attached!" {
+		t.Fatalf("unexpected final edit payload: %+v", edits[1])
 	}
 }

@@ -817,7 +817,7 @@ func (s *server) handleWhatsAppStoryMediaLinks(ctx context.Context, reporterID, 
 		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "media"})
 	}
 	queued := 0
-	providers := []string{}
+	fallbackProviders := []string{}
 	var lastErr error
 	for _, u := range urls {
 		job, _, _, err := s.queueStoryDownloadLink(ctx, reporterID, storyID, u)
@@ -826,9 +826,17 @@ func (s *server) handleWhatsAppStoryMediaLinks(ctx context.Context, reporterID, 
 			continue
 		}
 		queued++
-		if p := storyProviderLabel(toStr(job["provider"])); p != "" {
-			providers = append(providers, p)
+		jobID := toStr(job["id"])
+		label := storyProviderLabel(toStr(job["provider"]))
+		if label == "" {
+			label = "media"
 		}
+		if jobID != "" && s.startWhatsAppProgress(ctx, "dl:"+jobID, reporterID, storyID, phone,
+			fmt.Sprintf("⏳ %s link queued — starting download...", label),
+			"story-flow-link-queued:"+jobID) != nil {
+			continue
+		}
+		fallbackProviders = append(fallbackProviders, label)
 	}
 	if queued == 0 {
 		msg := "Could not queue that link."
@@ -836,14 +844,16 @@ func (s *server) handleWhatsAppStoryMediaLinks(ctx context.Context, reporterID, 
 			msg = fmt.Sprintf("Could not queue that link: %s.", lastErr.Error())
 		}
 		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
-			msg+"\n\nSend a public link (Google Drive, Dropbox, WeTransfer, TransferNow, or direct MP4/MP3), or send the file directly.",
+			msg+"\n\nSend a public link (Google Drive, Dropbox, Smash, WeTransfer, TransferNow, or direct MP4/MP3), or send the file directly.",
 			"story-flow-link-err:"+sourceID, map[string]any{"step": "media"})
 		return
 	}
-	via := strings.Join(providers, ", ")
-	s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
-		fmt.Sprintf("Media link queued (%s). Downloading now — I'll message you once it's attached, then reply DONE.", via),
-		"story-flow-link-queued:"+sourceID, map[string]any{"step": "media", "story_id": storyID})
+	if len(fallbackProviders) > 0 {
+		via := strings.Join(fallbackProviders, ", ")
+		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
+			fmt.Sprintf("Media link queued (%s). Downloading now — I'll message you once it's attached, then reply DONE.", via),
+			"story-flow-link-queued:"+sourceID, map[string]any{"step": "media", "story_id": storyID})
+	}
 }
 
 func (s *server) whatsAppStoryMediaStatus(ctx context.Context, storyID string) (ready, processing, failed int, err error) {

@@ -39,6 +39,8 @@ type server struct {
 	wa                   *openWAClient
 	whatsappMu           sync.Mutex
 	whatsappStoryMediaMu sync.Mutex
+	waProgressMu         sync.Mutex
+	waProgressMsgs       map[string]*whatsAppProgressMessage
 
 	emailTableWarnOnce sync.Once
 

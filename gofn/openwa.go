@@ -129,6 +129,61 @@ func (c *openWAClient) sendText(ctx context.Context, phone, text, idempotencyKey
 	return strings.TrimSpace(out.MessageID), nil
 }
 
+func (c *openWAClient) editText(ctx context.Context, phone, messageID, text string) error {
+	phone, ok := normalizeWhatsAppPhone(phone)
+	if !ok {
+		return &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+	}
+	messageID = strings.TrimSpace(messageID)
+	text = strings.TrimSpace(text)
+	if messageID == "" || text == "" {
+		return &openWAError{Status: http.StatusBadRequest, Message: "messageId and text are required"}
+	}
+	if r := []rune(text); len(r) > 4096 {
+		text = string(r[:4096])
+	}
+	if c.dryRun {
+		log.Printf("[whatsapp] dry-run edit to=%s id=%s text=%q", maskPhone(phone), messageID, truncateWhatsAppText(text, 160))
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"chatId":    phone + "@c.us",
+		"messageId": messageID,
+		"body":      text,
+	})
+	u := c.baseURL + "/sessions/" + url.PathEscape(c.sessionID) + "/messages/edit"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", c.apiKey)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		out := map[string]any{}
+		_ = json.Unmarshal(body, &out)
+		msg := toStr(out["message"])
+		if msg == "" {
+			msg = toStr(out["error"])
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		code := toStr(out["code"])
+		retry := time.Duration(0)
+		if sec := toFloat(out["retryAfterSeconds"]); sec > 0 {
+			retry = time.Duration(sec) * time.Second
+		}
+		return &openWAError{Status: resp.StatusCode, Code: code, Message: truncateWhatsAppText(msg, 500), RetryAfter: retry}
+	}
+	return nil
+}
+
 func (c *openWAClient) sendContact(ctx context.Context, phone, contactName, contactNumber, idempotencyKey string) (string, error) {
 	phone, ok := normalizeWhatsAppPhone(phone)
 	if !ok {
@@ -414,6 +469,10 @@ func whatsAppStoryMediaRoot() string {
 
 // downloadMedia streams a message's stored media to a temp file.
 func (c *openWAClient) downloadMedia(ctx context.Context, chatID, messageID string) (string, string, int64, error) {
+	return c.downloadMediaWithProgress(ctx, chatID, messageID, nil)
+}
+
+func (c *openWAClient) downloadMediaWithProgress(ctx context.Context, chatID, messageID string, onProgress func(int64, int64)) (string, string, int64, error) {
 	u := c.baseURL + "/sessions/" + url.PathEscape(c.sessionID) +
 		"/messages/" + url.PathEscape(chatID) + "/" + url.PathEscape(messageID) + "/media"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -436,7 +495,15 @@ func (c *openWAClient) downloadMedia(ctx context.Context, chatID, messageID stri
 	}
 	path := f.Name()
 	limit := whatsAppStoryMediaMaxBytes()
-	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, limit+1))
+	total := resp.ContentLength
+	if total < 0 {
+		total = 0
+	}
+	var dst io.Writer = f
+	if onProgress != nil {
+		dst = &storyProgressWriter{w: f, total: total, cb: onProgress}
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(path)
@@ -453,6 +520,9 @@ func (c *openWAClient) downloadMedia(ctx context.Context, chatID, messageID stri
 	if n == 0 {
 		_ = os.Remove(path)
 		return "", "", 0, fmt.Errorf("WhatsApp media is empty")
+	}
+	if onProgress != nil {
+		onProgress(n, total)
 	}
 	mimeType := resp.Header.Get("Content-Type")
 	if i := strings.Index(mimeType, ";"); i >= 0 {
