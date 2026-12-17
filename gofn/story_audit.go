@@ -466,10 +466,15 @@ func (s *server) handleListAuditQueue(w http.ResponseWriter, r *http.Request) {
 			"reporters(full_name,email)," +
 			"story_filings(id,platform,weight,status,submitted_at,review_note,reviewed_by,reviewed_at,review_reason_code,rejection_state,second_reviewer_id,second_reviewed_at,review_escalated_at)," +
 			"story_media(id,kind,status,mime_type)"},
-		"story_date": {"eq." + date},
-		"status":     {"in.(" + strings.Join(clean, ",") + ")"},
-		"order":      {"reporter_id.asc,created_at.asc"},
-		"limit":      {"200"},
+		"status": {"in.(" + strings.Join(clean, ",") + ")"},
+		"limit":  {"200"},
+	}
+	if strings.EqualFold(date, "all") {
+		date = "all"
+		vals.Set("order", "story_date.desc,submitted_at.desc.nullslast,created_at.desc")
+	} else {
+		vals.Set("story_date", "eq."+date)
+		vals.Set("order", "reporter_id.asc,created_at.asc")
 	}
 	if id := strings.TrimSpace(qv.Get("reporterId")); id != "" {
 		vals.Set("reporter_id", "eq."+id)

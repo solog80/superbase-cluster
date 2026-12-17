@@ -134,7 +134,7 @@ func (s *server) syncPitchReviewWhatsAppAlerts(pitchID, status, reason, actorID 
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		reviewer := s.staffReviewerLabel(ctx, actorID)
 		whenEAT := time.Now().In(eastAfrica).Format("15:04 EAT")
@@ -186,7 +186,7 @@ func (s *server) syncPitchReviewWhatsAppAlerts(pitchID, status, reason, actorID 
 			}
 
 			// Always add the emoji reaction (works even after WhatsApp's 15m edit window).
-			reactCtx, reactCancel := context.WithTimeout(ctx, 8*time.Second)
+			reactCtx, reactCancel := context.WithTimeout(ctx, 15*time.Second)
 			if rerr := s.wa.reactMessage(reactCtx, toPhone, msgID, emoji); rerr != nil {
 				log.Printf("[whatsapp-review-sync] pitch react failed pitch=%s msg=%s: %v", pitchID, msgID, rerr)
 			}
@@ -194,7 +194,7 @@ func (s *server) syncPitchReviewWhatsAppAlerts(pitchID, status, reason, actorID 
 
 			edited := false
 			if s.alertCanBeEdited(row) {
-				editCtx, editCancel := context.WithTimeout(ctx, 8*time.Second)
+				editCtx, editCancel := context.WithTimeout(ctx, 15*time.Second)
 				if eerr := s.wa.editText(editCtx, toPhone, msgID, updatedBody); eerr == nil {
 					edited = true
 					if rowID != "" {
@@ -211,8 +211,8 @@ func (s *server) syncPitchReviewWhatsAppAlerts(pitchID, status, reason, actorID 
 
 			// Past the 15-minute edit window (or if edit failed), send a short
 			// quoted reply to the other admins/editors.
-			if !edited && recipientID != actorID {
-				replyCtx, replyCancel := context.WithTimeout(ctx, 10*time.Second)
+			if !edited && recipientID != actorID && ctx.Err() == nil {
+				replyCtx, replyCancel := context.WithTimeout(ctx, 15*time.Second)
 				if _, qerr := s.wa.replyText(replyCtx, toPhone, msgID, formatPitchQuotedReply(status, reviewer, reason, whenEAT)); qerr != nil {
 					log.Printf("[whatsapp-review-sync] pitch reply failed pitch=%s msg=%s: %v", pitchID, msgID, qerr)
 				}
@@ -299,7 +299,7 @@ func (s *server) syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform,
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
 		story, err := s.storyByID(ctx, storyID)
@@ -393,7 +393,7 @@ func (s *server) syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform,
 			}
 
 			if reaction != "" {
-				reactCtx, reactCancel := context.WithTimeout(ctx, 8*time.Second)
+				reactCtx, reactCancel := context.WithTimeout(ctx, 15*time.Second)
 				if rerr := s.wa.reactMessage(reactCtx, toPhone, msgID, reaction); rerr != nil {
 					log.Printf("[whatsapp-review-sync] story react failed story=%s msg=%s: %v", storyID, msgID, rerr)
 				}
@@ -402,7 +402,7 @@ func (s *server) syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform,
 
 			edited := false
 			if s.alertCanBeEdited(row) {
-				editCtx, editCancel := context.WithTimeout(ctx, 8*time.Second)
+				editCtx, editCancel := context.WithTimeout(ctx, 15*time.Second)
 				if eerr := s.wa.editText(editCtx, toPhone, msgID, updatedBody); eerr == nil {
 					edited = true
 					if rowID != "" {
@@ -417,8 +417,8 @@ func (s *server) syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform,
 				editCancel()
 			}
 
-			if !edited && recipientID != actorID {
-				replyCtx, replyCancel := context.WithTimeout(ctx, 10*time.Second)
+			if !edited && recipientID != actorID && ctx.Err() == nil {
+				replyCtx, replyCancel := context.WithTimeout(ctx, 15*time.Second)
 				if _, qerr := s.wa.replyText(replyCtx, toPhone, msgID, replyText); qerr != nil {
 					log.Printf("[whatsapp-review-sync] story reply failed story=%s msg=%s: %v", storyID, msgID, qerr)
 				}
