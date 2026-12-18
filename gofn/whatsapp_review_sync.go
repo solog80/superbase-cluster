@@ -83,6 +83,8 @@ func formatReviewedPitchAlertBody(origBody, status, reviewer, reason, whenEAT st
 		base = base[:i]
 	}
 	base = strings.Replace(base, "\nReply APPROVED or DENIED to review.", "", 1)
+	base = strings.Replace(base, "\n\nQuote-reply APPROVED or DENIED <reason> to review.", "", 1)
+	base = strings.Replace(base, "\nQuote-reply APPROVED or DENIED <reason> to review.", "", 1)
 	base = strings.Replace(base, "Status: Pending", "Status: "+statusLabelForPitch(status), 1)
 	base = strings.Replace(base, "Status: Changes requested", "Status: "+statusLabelForPitch(status), 1)
 	base = strings.TrimSpace(base)
@@ -144,7 +146,7 @@ func (s *server) syncPitchReviewWhatsAppAlerts(pitchID, status, reason, actorID 
 		}
 
 		body, _, err := s.doRest(ctx, "whatsapp_outbox", url.Values{
-			"select":       {"id,recipient_id,to_phone,body,status,provider_message_id,sent_at,created_at"},
+			"select":       {"id,recipient_kind,recipient_id,to_phone,body,status,provider_message_id,sent_at,created_at"},
 			"template_key": {"eq.pitch_created"},
 			"dedupe_key":   {"like.pitch-*:" + pitchID + ":*"},
 			"order":        {"created_at.desc"},
@@ -210,8 +212,9 @@ func (s *server) syncPitchReviewWhatsAppAlerts(pitchID, status, reason, actorID 
 			}
 
 			// Past the 15-minute edit window (or if edit failed), send a short
-			// quoted reply to the other admins/editors.
-			if !edited && recipientID != actorID && ctx.Err() == nil {
+			// quoted reply to the other admins/editors (and always in groups).
+			isGroup := toStr(row["recipient_kind"]) == "group" || isWhatsAppGroupJID(toPhone)
+			if !edited && (isGroup || recipientID != actorID) && ctx.Err() == nil {
 				replyCtx, replyCancel := context.WithTimeout(ctx, 15*time.Second)
 				if _, qerr := s.wa.replyText(replyCtx, toPhone, msgID, formatPitchQuotedReply(status, reviewer, reason, whenEAT)); qerr != nil {
 					log.Printf("[whatsapp-review-sync] pitch reply failed pitch=%s msg=%s: %v", pitchID, msgID, qerr)
@@ -284,6 +287,8 @@ func formatReviewedStoryAlertBody(origBody string, lines []string) string {
 	if i := strings.Index(base, whatsAppReviewStatusMarker); i >= 0 {
 		base = base[:i]
 	}
+	base = strings.Replace(base, "\n\nQuote-reply APPROVED or DENIED <reason> to review.", "", 1)
+	base = strings.Replace(base, "\nQuote-reply APPROVED or DENIED <reason> to review.", "", 1)
 	base = strings.TrimSpace(base)
 	if len(lines) == 0 {
 		return base
@@ -352,7 +357,7 @@ func (s *server) syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform,
 		}
 
 		body, _, err := s.doRest(ctx, "whatsapp_outbox", url.Values{
-			"select":       {"id,recipient_id,to_phone,body,status,provider_message_id,sent_at,created_at"},
+			"select":       {"id,recipient_kind,recipient_id,to_phone,body,status,provider_message_id,sent_at,created_at"},
 			"template_key": {"eq.story_submitted"},
 			"dedupe_key":   {"like.story-submitted:" + storyID + ":*"},
 			"order":        {"created_at.desc"},
@@ -417,7 +422,8 @@ func (s *server) syncStoryReviewWhatsAppAlerts(storyID, actorID, latestPlatform,
 				editCancel()
 			}
 
-			if !edited && recipientID != actorID && ctx.Err() == nil {
+			isGroup := toStr(row["recipient_kind"]) == "group" || isWhatsAppGroupJID(toPhone)
+			if !edited && (isGroup || recipientID != actorID) && ctx.Err() == nil {
 				replyCtx, replyCancel := context.WithTimeout(ctx, 15*time.Second)
 				if _, qerr := s.wa.replyText(replyCtx, toPhone, msgID, replyText); qerr != nil {
 					log.Printf("[whatsapp-review-sync] story reply failed story=%s msg=%s: %v", storyID, msgID, qerr)

@@ -11,36 +11,48 @@ import (
 	"time"
 )
 
+func (s *server) quotedWhatsAppAlertTarget(ctx context.Context, data map[string]any) (kind, id string, ok bool) {
+	quoted, hasQuote := data["quotedMessage"].(map[string]any)
+	if !hasQuote {
+		return "", "", false
+	}
+	qid := strings.TrimSpace(toStr(quoted["id"]))
+	if qid == "" {
+		qid = strings.TrimSpace(toStr(quoted["messageId"]))
+	}
+	if qid == "" {
+		return "", "", false
+	}
+	body, _, qerr := s.doRest(ctx, "whatsapp_outbox", url.Values{
+		"select":              {"template_key,payload"},
+		"provider_message_id": {"eq." + qid},
+		"limit":               {"1"},
+	})
+	if qerr != nil {
+		return "", "", false
+	}
+	var rows []map[string]any
+	if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
+		return "", "", false
+	}
+	template := toStr(rows[0]["template_key"])
+	payload, _ := rows[0]["payload"].(map[string]any)
+	if template == "story_submitted" {
+		if sid := strings.TrimSpace(toStr(payload["story_id"])); sid != "" {
+			return "story", sid, true
+		}
+	}
+	if template == "pitch_created" {
+		if pid := strings.TrimSpace(toStr(payload["pitch_id"])); pid != "" {
+			return "pitch", pid, true
+		}
+	}
+	return "", "", false
+}
+
 func (s *server) whatsAppAlertTarget(ctx context.Context, phone string, data map[string]any) (kind, id string, err error) {
-	if quoted, ok := data["quotedMessage"].(map[string]any); ok {
-		qid := strings.TrimSpace(toStr(quoted["id"]))
-		if qid == "" {
-			qid = strings.TrimSpace(toStr(quoted["messageId"]))
-		}
-		if qid != "" {
-			body, _, qerr := s.doRest(ctx, "whatsapp_outbox", url.Values{
-				"select":              {"template_key,payload"},
-				"provider_message_id": {"eq." + qid},
-				"limit":               {"1"},
-			})
-			if qerr == nil {
-				var rows []map[string]any
-				if json.Unmarshal(body, &rows) == nil && len(rows) > 0 {
-					template := toStr(rows[0]["template_key"])
-					payload, _ := rows[0]["payload"].(map[string]any)
-					if template == "story_submitted" {
-						if sid := strings.TrimSpace(toStr(payload["story_id"])); sid != "" {
-							return "story", sid, nil
-						}
-					}
-					if template == "pitch_created" {
-						if pid := strings.TrimSpace(toStr(payload["pitch_id"])); pid != "" {
-							return "pitch", pid, nil
-						}
-					}
-				}
-			}
-		}
+	if kind, id, ok := s.quotedWhatsAppAlertTarget(ctx, data); ok {
+		return kind, id, nil
 	}
 	normalized, ok := normalizeWhatsAppPhone(phone)
 	if !ok {
@@ -160,10 +172,20 @@ func (s *server) handleWhatsAppStoryReview(ctx context.Context, data map[string]
 	if b, _ := data["fromMe"].(bool); b {
 		return false
 	}
-	if b, _ := data["isGroup"].(bool); b {
-		return false
+	isGroup, _ := data["isGroup"].(bool)
+	var groupRoute *whatsAppGroupRoute
+	if isGroup {
+		groupRoute = s.whatsAppReviewGroupRoute(ctx, toStr(data["chatId"]))
+		if groupRoute == nil {
+			return false
+		}
 	}
-	phone := whatsAppSenderPhone(data)
+	var phone string
+	if isGroup {
+		phone = whatsAppGroupSenderPhone(data)
+	} else {
+		phone = whatsAppSenderPhone(data)
+	}
 	if phone == "" {
 		return false
 	}
@@ -173,9 +195,18 @@ func (s *server) handleWhatsAppStoryReview(ctx context.Context, data map[string]
 	}
 	staffID := toStr(staff["id"])
 	replyPhone := toStr(staff["phone"])
-	kind, targetID, err := s.whatsAppAlertTarget(ctx, replyPhone, data)
-	if err != nil || kind != "story" {
-		return false
+	var kind, targetID string
+	if isGroup {
+		var ok bool
+		kind, targetID, ok = s.quotedWhatsAppAlertTarget(ctx, data)
+		if !ok || kind != "story" {
+			return false
+		}
+	} else {
+		kind, targetID, err = s.whatsAppAlertTarget(ctx, replyPhone, data)
+		if err != nil || kind != "story" {
+			return false
+		}
 	}
 	sourceID := strings.TrimSpace(toStr(data["id"]))
 	if sourceID == "" {
@@ -184,54 +215,91 @@ func (s *server) handleWhatsAppStoryReview(ctx context.Context, data map[string]
 	if !s.claimWhatsAppInbound(ctx, sourceID, staffID) {
 		return true
 	}
+	sendReply := func(template, msg string) {
+		if isGroup && groupRoute != nil {
+			s.sendGroupReviewReply(ctx, groupRoute.GroupJID, sourceID, template, msg)
+			return
+		}
+		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, template, msg)
+	}
 	action, reason := parseWhatsAppPitchReview(body)
 	story, err := s.storyByID(ctx, targetID)
 	if err != nil {
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_help", "Story not found.")
+		sendReply("story_review_help", "Story not found.")
 		return true
 	}
 	if toStr(story["reporter_id"]) == staffID {
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_help",
+		sendReply("story_review_help",
 			"You can't approve or deny your own story. Another admin or editor must review it.")
 		return true
 	}
 	pending := pendingStoryFilings(story)
+	// When reviewing inside a platform-scoped group (e.g. Live Radio), restrict
+	// review strictly to pending filings belonging to that group's platforms.
+	if isGroup && groupRoute != nil {
+		scoped := make([]map[string]any, 0, len(pending))
+		for _, f := range pending {
+			if groupRoute.matchesPlatform(toStr(f["platform"])) {
+				scoped = append(scoped, f)
+			}
+		}
+		pending = scoped
+	}
 	if len(pending) == 0 {
 		_, err := s.reviewStoryFromWhatsApp(ctx, staffID, targetID, action, reason, nil)
 		if err != nil {
-			s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_help", err.Error())
+			sendReply("story_review_help", err.Error())
 		}
 		return true
 	}
 	if len(pending) > 1 {
+		if isGroup {
+			sendReply("story_review_help",
+				"This story has multiple pending platforms. Open the Story Desk link or reply in your 1-on-1 News Desk chat to pick platforms.")
+			return true
+		}
 		if err := s.setWhatsAppStoryReviewSession(ctx, staffID, replyPhone, targetID, action, "choose", nil, reason); err != nil {
 			log.Printf("[whatsapp-story-review] choice session failed staff=%s: %v", staffID, err)
 		}
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_help",
+		sendReply("story_review_help",
 			storyFilingChoicePrompt(toStr(story["title"]), pending, action))
 		return true
 	}
 	filingID := toStr(pending[0]["id"])
+	platformLabel := pitchPlatformLabel(toStr(pending[0]["platform"]))
 	if action == "reject" && reason == "" {
+		if isGroup {
+			sendReply("story_review_help",
+				"Add a reason in the same message — quote-reply to the story alert with: DENIED <reason>")
+			return true
+		}
 		if err := s.setWhatsAppStoryReviewSession(ctx, staffID, replyPhone, targetID, "reject", "reason", []string{filingID}, ""); err != nil {
 			log.Printf("[whatsapp-story-review] reason session failed staff=%s: %v", staffID, err)
 		}
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_help",
+		sendReply("story_review_help",
 			"Add a reason for denying this story.\n\nJust reply with the reason.")
 		return true
 	}
 	title, err := s.reviewStoryFromWhatsApp(ctx, staffID, targetID, action, reason, []string{filingID})
 	if err != nil {
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_help", err.Error())
+		sendReply("story_review_help", err.Error())
 		return true
 	}
 	var msg string
 	if action == "approve" {
-		msg = fmt.Sprintf("Approved: %s\n\nThe reporter has been notified.", title)
+		if isGroup {
+			msg = fmt.Sprintf("Approved (%s): %s\n\nThe reporter has been notified.", platformLabel, title)
+		} else {
+			msg = fmt.Sprintf("Approved: %s\n\nThe reporter has been notified.", title)
+		}
 	} else {
-		msg = fmt.Sprintf("Denied: %s\nReason: %s\n\nThe reporter has been notified.", title, reason)
+		if isGroup {
+			msg = fmt.Sprintf("Denied (%s): %s\nReason: %s\n\nThe reporter has been notified.", platformLabel, title, reason)
+		} else {
+			msg = fmt.Sprintf("Denied: %s\nReason: %s\n\nThe reporter has been notified.", title, reason)
+		}
 	}
-	s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "story_review_ack", msg)
+	sendReply("story_review_ack", msg)
 	return true
 }
 

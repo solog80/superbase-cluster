@@ -227,3 +227,87 @@ func TestReviewAlertFormattingAndOpenWAActions(t *testing.T) {
 		t.Fatalf("unexpected reply payload: %+v", gotReply)
 	}
 }
+
+func TestWhatsAppGroupTargetAndRouting(t *testing.T) {
+	target, chatID, isGroup, ok := normalizeWhatsAppTarget("120363413615952129@g.us")
+	if !ok || !isGroup || target != "120363413615952129@g.us" || chatID != "120363413615952129@g.us" {
+		t.Fatalf("unexpected group target: target=%q chatID=%q isGroup=%v ok=%v", target, chatID, isGroup, ok)
+	}
+	target, chatID, isGroup, ok = normalizeWhatsAppTarget("+256772846163")
+	if !ok || isGroup || target != "256772846163" || chatID != "256772846163@c.us" {
+		t.Fatalf("unexpected phone target: target=%q chatID=%q isGroup=%v ok=%v", target, chatID, isGroup, ok)
+	}
+	if _, _, _, ok := normalizeWhatsAppTarget("bad group@g.us"); ok {
+		t.Fatalf("expected invalid group JID to fail")
+	}
+
+	routes := []whatsAppGroupRoute{
+		{
+			GroupJID:         "120363413615952129@g.us",
+			GroupName:        "SALT FM LIVE NEWS BROADCAST",
+			Platforms:        []string{"live_radio"},
+			SendPitches:      true,
+			SendStories:      true,
+			ReplaceStaffDMs:  false,
+			AllowGroupReview: true,
+			Enabled:          true,
+		},
+	}
+
+	// Non-live_radio must NOT match.
+	if m, sup := filterGroupRoutes(routes, "pitch", []string{"radio", "tv", "website"}); len(m) != 0 || sup {
+		t.Fatalf("expected non-live_radio to not match, got %+v sup=%v", m, sup)
+	}
+	// live_radio MUST match, and with replace_staff_dms=false must keep DMs.
+	if m, sup := filterGroupRoutes(routes, "pitch", []string{"live_radio"}); len(m) != 1 || sup {
+		t.Fatalf("expected live_radio pitch to match without suppressing DMs, got %+v sup=%v", m, sup)
+	}
+	if m, sup := filterGroupRoutes(routes, "story", []string{"tv", "live_radio"}); len(m) != 1 || sup {
+		t.Fatalf("expected tv+live_radio story to match group, got %+v sup=%v", m, sup)
+	}
+
+	// Verify openWAClient preserves @g.us chatId across sendText, editText, reactMessage, replyText.
+	var mu sync.Mutex
+	seen := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		seen[r.URL.Path] = toStr(body["chatId"])
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"messageId":"grp-msg-1"}`))
+	}))
+	defer srv.Close()
+
+	wa := &openWAClient{baseURL: srv.URL, apiKey: "k", sessionID: "news", client: srv.Client()}
+	gid := "120363413615952129@g.us"
+	if _, err := wa.sendText(context.Background(), gid, "Live radio pitch", "k1"); err != nil {
+		t.Fatalf("group sendText failed: %v", err)
+	}
+	if err := wa.editText(context.Background(), gid, "grp-msg-1", "Updated"); err != nil {
+		t.Fatalf("group editText failed: %v", err)
+	}
+	if err := wa.reactMessage(context.Background(), gid, "grp-msg-1", "✅"); err != nil {
+		t.Fatalf("group reactMessage failed: %v", err)
+	}
+	if _, err := wa.replyText(context.Background(), gid, "grp-msg-1", "Approved"); err != nil {
+		t.Fatalf("group replyText failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range []string{
+		"/sessions/news/messages/send-text",
+		"/sessions/news/messages/edit",
+		"/sessions/news/messages/react",
+		"/sessions/news/messages/reply",
+	} {
+		if seen[p] != gid {
+			t.Fatalf("endpoint %s got chatId=%q want %q", p, seen[p], gid)
+		}
+	}
+
+	// Group sender extraction should ignore @g.us and read author/senderPhone.
+	if got := whatsAppGroupSenderPhone(map[string]any{"from": gid, "author": "256772111222@c.us"}); got != "256772111222" {
+		t.Fatalf("unexpected group sender phone: %q", got)
+	}
+}

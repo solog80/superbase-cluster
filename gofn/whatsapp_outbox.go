@@ -87,8 +87,8 @@ func (s *server) processWhatsAppRow(ctx context.Context, row map[string]any) {
 		return
 	}
 	attempts := int(toFloat(row["attempts"])) + 1
-	if _, ok := normalizeWhatsAppPhone(phone); !ok {
-		s.finishWhatsAppOutbox(ctx, id, "failed", attempts, "invalid recipient phone", "")
+	if _, _, _, ok := normalizeWhatsAppTarget(phone); !ok {
+		s.finishWhatsAppOutbox(ctx, id, "failed", attempts, "invalid recipient phone or group", "")
 		return
 	}
 	if err := s.restPatch(ctx, "whatsapp_outbox", "id=eq."+url.QueryEscape(id), map[string]any{
@@ -223,9 +223,9 @@ func (s *server) insertWhatsAppOutbox(ctx context.Context, kind, recipientID, ph
 	if s.wa == nil {
 		return
 	}
-	normalized, ok := normalizeWhatsAppPhone(phone)
+	normalized, _, _, ok := normalizeWhatsAppTarget(phone)
 	if !ok {
-		log.Printf("[whatsapp] skipped invalid phone kind=%s recipient=%s", kind, recipientID)
+		log.Printf("[whatsapp] skipped invalid target kind=%s recipient=%s", kind, recipientID)
 		return
 	}
 	if payload == nil {
@@ -322,6 +322,47 @@ func (s *server) queuePitchCreatedWhatsApp(actorID, reporterID, pitchID, title, 
 			labels = []string{"—"}
 		}
 		link := strings.TrimSuffix(getenv("STORIES_APP_URL", "https://admin.saltmedia.ug"), "/") + "/pitches"
+		priorityLabel := priority
+		if priorityLabel != "" {
+			priorityLabel = strings.ToUpper(priorityLabel[:1]) + priorityLabel[1:]
+		}
+		buildPitchAlert := func(isGroup, allowGroupReview bool) string {
+			var text strings.Builder
+			fmt.Fprintf(&text, "Salt Media News Desk\n\nNew pitch: %s\n", truncateWhatsAppText(title, 140))
+			fmt.Fprintf(&text, "By %s\n", creator)
+			if reporterName != "" {
+				fmt.Fprintf(&text, "For %s\n", reporterName)
+			}
+			fmt.Fprintf(&text, "Platforms: %s\nPriority: %s\nStatus: %s\n", strings.Join(labels, ", "), priorityLabel, statusLabelForPitch(status))
+			if dueDate != "" {
+				fmt.Fprintf(&text, "Due: %s\n", dueDate)
+			}
+			if strings.TrimSpace(summary) != "" {
+				fmt.Fprintf(&text, "\n%s\n", truncateWhatsAppText(summary, 400))
+			}
+			if isGroup {
+				if allowGroupReview {
+					fmt.Fprintf(&text, "\nOpen: %s\n\nQuote-reply APPROVED or DENIED <reason> to review.", link)
+				} else {
+					fmt.Fprintf(&text, "\nOpen: %s", link)
+				}
+			} else {
+				fmt.Fprintf(&text, "\nOpen: %s\n\nReply APPROVED or DENIED to review.\nReply STOP to stop WhatsApp alerts.", link)
+			}
+			return text.String()
+		}
+
+		groupRoutes, suppressStaffDMs := s.matchingWhatsAppGroupRoutes(ctx, "pitch", platforms)
+		for _, route := range groupRoutes {
+			s.insertWhatsAppOutbox(ctx, "group", route.GroupJID, route.GroupJID, "pitch_created",
+				buildPitchAlert(true, route.AllowGroupReview),
+				fmt.Sprintf("pitch-%s:%s:group:%s", event, pitchID, route.GroupJID),
+				map[string]any{"pitch_id": pitchID, "event": event, "group_jid": route.GroupJID})
+		}
+		if suppressStaffDMs {
+			return
+		}
+
 		body, _, err := s.doRest(ctx, "users", url.Values{
 			"select":     {"id,name,phone,whatsapp_alerts,whatsapp_opted_out_at"},
 			"role":       {"in.(admin,editor)"},
@@ -333,6 +374,7 @@ func (s *server) queuePitchCreatedWhatsApp(actorID, reporterID, pitchID, title, 
 		var users []map[string]any
 		_ = json.Unmarshal(body, &users)
 		seen := map[string]bool{}
+		dmText := buildPitchAlert(false, false)
 		for _, user := range users {
 			uid := strings.TrimSpace(toStr(user["id"]))
 			if uid == "" || uid == actorID || !whatsAppRecipientReady(user) {
@@ -343,25 +385,7 @@ func (s *server) queuePitchCreatedWhatsApp(actorID, reporterID, pitchID, title, 
 				continue
 			}
 			seen[phone] = true
-			var text strings.Builder
-			fmt.Fprintf(&text, "Salt Media News Desk\n\nNew pitch: %s\n", truncateWhatsAppText(title, 140))
-			fmt.Fprintf(&text, "By %s\n", creator)
-			if reporterName != "" {
-				fmt.Fprintf(&text, "For %s\n", reporterName)
-			}
-			priorityLabel := priority
-			if priorityLabel != "" {
-				priorityLabel = strings.ToUpper(priorityLabel[:1]) + priorityLabel[1:]
-			}
-			fmt.Fprintf(&text, "Platforms: %s\nPriority: %s\nStatus: %s\n", strings.Join(labels, ", "), priorityLabel, statusLabelForPitch(status))
-			if dueDate != "" {
-				fmt.Fprintf(&text, "Due: %s\n", dueDate)
-			}
-			if strings.TrimSpace(summary) != "" {
-				fmt.Fprintf(&text, "\n%s\n", truncateWhatsAppText(summary, 400))
-			}
-			fmt.Fprintf(&text, "\nOpen: %s\n\nReply APPROVED or DENIED to review.\nReply STOP to stop WhatsApp alerts.", link)
-			s.insertWhatsAppOutbox(ctx, "staff", uid, phone, "pitch_created", text.String(), fmt.Sprintf("pitch-%s:%s:%s", event, pitchID, uid), map[string]any{
+			s.insertWhatsAppOutbox(ctx, "staff", uid, phone, "pitch_created", dmText, fmt.Sprintf("pitch-%s:%s:%s", event, pitchID, uid), map[string]any{
 				"pitch_id": pitchID, "event": event,
 			})
 		}
@@ -505,6 +529,32 @@ func (s *server) queueStorySubmittedWhatsApp(storyID, actorID, title, storyDate,
 			labels = []string{"—"}
 		}
 		link := strings.TrimSuffix(getenv("STORIES_APP_URL", "https://admin.saltmedia.ug"), "/") + "/story-audit/" + storyID
+		buildStoryAlert := func(isGroup, allowGroupReview bool) string {
+			var text strings.Builder
+			fmt.Fprintf(&text, "Salt Media News Desk\n\nNew story submitted: %s\n", truncateWhatsAppText(title, 140))
+			fmt.Fprintf(&text, "By %s\nPlatforms: %s\nDate: %s\n", reporterName, strings.Join(labels, ", "), storyDate)
+			if strings.TrimSpace(summary) != "" {
+				fmt.Fprintf(&text, "\nSummary:\n%s\n", truncateWhatsAppText(summary, 500))
+			}
+			fmt.Fprintf(&text, "\nOpen the Story Desk to review it: %s", link)
+			if isGroup && allowGroupReview {
+				fmt.Fprintf(&text, "\n\nQuote-reply APPROVED or DENIED <reason> to review.")
+			}
+			return text.String()
+		}
+
+		version := time.Now().UTC().Format("20060102T150405")
+		groupRoutes, suppressStaffDMs := s.matchingWhatsAppGroupRoutes(ctx, "story", platforms)
+		for _, route := range groupRoutes {
+			s.insertWhatsAppOutbox(ctx, "group", route.GroupJID, route.GroupJID, "story_submitted",
+				buildStoryAlert(true, route.AllowGroupReview),
+				fmt.Sprintf("story-submitted:%s:group:%s:%s", storyID, route.GroupJID, version),
+				map[string]any{"story_id": storyID, "event": "submitted", "group_jid": route.GroupJID})
+		}
+		if suppressStaffDMs {
+			return
+		}
+
 		body, _, err := s.doRest(ctx, "users", url.Values{
 			"select":     {"id,name,phone,whatsapp_alerts,whatsapp_opted_out_at"},
 			"role":       {"in.(admin,editor)"},
@@ -516,7 +566,7 @@ func (s *server) queueStorySubmittedWhatsApp(storyID, actorID, title, storyDate,
 		var users []map[string]any
 		_ = json.Unmarshal(body, &users)
 		seen := map[string]bool{}
-		version := time.Now().UTC().Format("20060102T150405")
+		dmText := buildStoryAlert(false, false)
 		for _, user := range users {
 			uid := strings.TrimSpace(toStr(user["id"]))
 			if uid == "" || uid == actorID || !whatsAppRecipientReady(user) {
@@ -527,14 +577,7 @@ func (s *server) queueStorySubmittedWhatsApp(storyID, actorID, title, storyDate,
 				continue
 			}
 			seen[phone] = true
-			var text strings.Builder
-			fmt.Fprintf(&text, "Salt Media News Desk\n\nNew story submitted: %s\n", truncateWhatsAppText(title, 140))
-			fmt.Fprintf(&text, "By %s\nPlatforms: %s\nDate: %s\n", reporterName, strings.Join(labels, ", "), storyDate)
-			if strings.TrimSpace(summary) != "" {
-				fmt.Fprintf(&text, "\nSummary:\n%s\n", truncateWhatsAppText(summary, 500))
-			}
-			fmt.Fprintf(&text, "\nOpen the Story Desk to review it: %s", link)
-			s.insertWhatsAppOutbox(ctx, "staff", uid, phone, "story_submitted", text.String(),
+			s.insertWhatsAppOutbox(ctx, "staff", uid, phone, "story_submitted", dmText,
 				fmt.Sprintf("story-submitted:%s:%s:%s", storyID, uid, version), map[string]any{
 					"story_id": storyID, "event": "submitted",
 				})

@@ -66,30 +66,46 @@ func (s *server) whatsAppStaffByPhone(ctx context.Context, phone string) (map[st
 	return nil, fmt.Errorf("no editor/admin for this phone")
 }
 
+func (s *server) quotedPitchForWhatsAppReview(ctx context.Context, data map[string]any) (map[string]any, bool) {
+	quoted, ok := data["quotedMessage"].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	id := strings.TrimSpace(toStr(quoted["id"]))
+	if id == "" {
+		id = strings.TrimSpace(toStr(quoted["messageId"]))
+	}
+	if id == "" {
+		return nil, false
+	}
+	body, _, err := s.doRest(ctx, "whatsapp_outbox", url.Values{
+		"select":              {"payload"},
+		"provider_message_id": {"eq." + id},
+		"template_key":        {"eq.pitch_created"},
+		"limit":               {"1"},
+	})
+	if err != nil {
+		return nil, false
+	}
+	var rows []map[string]any
+	if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
+		return nil, false
+	}
+	payload, _ := rows[0]["payload"].(map[string]any)
+	pitchID := strings.TrimSpace(toStr(payload["pitch_id"]))
+	if pitchID == "" {
+		return nil, false
+	}
+	pitch, err := s.pitchByID(ctx, pitchID)
+	if err != nil {
+		return nil, false
+	}
+	return pitch, true
+}
+
 func (s *server) pitchForWhatsAppReview(ctx context.Context, staffID, phone string, data map[string]any) (map[string]any, error) {
-	if quoted, ok := data["quotedMessage"].(map[string]any); ok {
-		id := strings.TrimSpace(toStr(quoted["id"]))
-		if id == "" {
-			id = strings.TrimSpace(toStr(quoted["messageId"]))
-		}
-		if id != "" {
-			body, _, err := s.doRest(ctx, "whatsapp_outbox", url.Values{
-				"select":              {"payload"},
-				"provider_message_id": {"eq." + id},
-				"template_key":        {"eq.pitch_created"},
-				"limit":               {"1"},
-			})
-			if err == nil {
-				var rows []map[string]any
-				if json.Unmarshal(body, &rows) == nil && len(rows) > 0 {
-					if payload, ok := rows[0]["payload"].(map[string]any); ok {
-						if pitchID := strings.TrimSpace(toStr(payload["pitch_id"])); pitchID != "" {
-							return s.pitchByID(ctx, pitchID)
-						}
-					}
-				}
-			}
-		}
+	if pitch, ok := s.quotedPitchForWhatsAppReview(ctx, data); ok {
+		return pitch, nil
 	}
 
 	// If there is no quoted alert, check the staff member's own pending pitch
@@ -205,10 +221,20 @@ func (s *server) handleWhatsAppPitchReview(ctx context.Context, data map[string]
 	if b, _ := data["fromMe"].(bool); b {
 		return false
 	}
-	if b, _ := data["isGroup"].(bool); b {
-		return false
+	isGroup, _ := data["isGroup"].(bool)
+	var groupRoute *whatsAppGroupRoute
+	if isGroup {
+		groupRoute = s.whatsAppReviewGroupRoute(ctx, toStr(data["chatId"]))
+		if groupRoute == nil {
+			return false
+		}
 	}
-	phone := whatsAppSenderPhone(data)
+	var phone string
+	if isGroup {
+		phone = whatsAppGroupSenderPhone(data)
+	} else {
+		phone = whatsAppSenderPhone(data)
+	}
 	if phone == "" {
 		return false
 	}
@@ -222,33 +248,57 @@ func (s *server) handleWhatsAppPitchReview(ctx context.Context, data map[string]
 	if sourceID == "" {
 		sourceID = strings.TrimSpace(idempotencyKey)
 	}
+	action, reason := parseWhatsAppPitchReview(body)
+
+	var pitch map[string]any
+	if isGroup {
+		// In groups, strictly require quote-replying to a bot pitch alert so
+		// casual "yes" / "approved" chat messages are never misread.
+		var ok bool
+		pitch, ok = s.quotedPitchForWhatsAppReview(ctx, data)
+		if !ok {
+			return false
+		}
+	}
 	if !s.claimWhatsAppInbound(ctx, sourceID, staffID) {
 		return true
 	}
-	action, reason := parseWhatsAppPitchReview(body)
-	pitch, err := s.pitchForWhatsAppReview(ctx, staffID, replyPhone, data)
-	if err != nil {
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "pitch_review_help",
-			"Which pitch?\n\nReply to/quote the pitch alert, or send APPROVED or DENIED after opening the latest alert.")
-		return true
+	sendReply := func(template, msg string) {
+		if isGroup && groupRoute != nil {
+			s.sendGroupReviewReply(ctx, groupRoute.GroupJID, sourceID, template, msg)
+			return
+		}
+		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, template, msg)
+	}
+	if !isGroup {
+		pitch, err = s.pitchForWhatsAppReview(ctx, staffID, replyPhone, data)
+		if err != nil {
+			sendReply("pitch_review_help",
+				"Which pitch?\n\nReply to/quote the pitch alert, or send APPROVED or DENIED after opening the latest alert.")
+			return true
+		}
 	}
 	if toStr(pitch["created_by"]) == staffID || toStr(pitch["reporter_id"]) == staffID {
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "pitch_review_help",
+		sendReply("pitch_review_help",
 			"You can't approve or deny your own pitch. Another admin or editor must review it.")
 		return true
 	}
 	if action == "reject" && reason == "" {
+		if isGroup {
+			sendReply("pitch_review_help",
+				"Add a reason in the same message — quote-reply to the pitch alert with: DENIED <reason>")
+			return true
+		}
 		if err := s.setWhatsAppPitchReviewSession(ctx, staffID, replyPhone, toStr(pitch["id"])); err != nil {
 			log.Printf("[whatsapp-pitch-review] reason session failed staff=%s: %v", staffID, err)
 		}
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "pitch_review_help",
+		sendReply("pitch_review_help",
 			"Add a reason for denying this pitch.\n\nJust reply with the reason.")
 		return true
 	}
 	next, err := s.reviewPitchFromWhatsApp(ctx, staffID, pitch, action, reason)
 	if err != nil {
-		s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "pitch_review_help",
-			err.Error())
+		sendReply("pitch_review_help", err.Error())
 		return true
 	}
 	title := toStr(pitch["title"])
@@ -258,7 +308,7 @@ func (s *server) handleWhatsAppPitchReview(ctx context.Context, data map[string]
 	} else {
 		msg = fmt.Sprintf("Denied: %s\nReason: %s\n\nThe reporter has been notified.", title, reason)
 	}
-	s.sendPitchReviewReply(ctx, staffID, replyPhone, sourceID, "pitch_review_ack", msg)
+	sendReply("pitch_review_ack", msg)
 	return true
 }
 

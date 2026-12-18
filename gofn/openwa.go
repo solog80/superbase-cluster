@@ -70,9 +70,9 @@ func newOpenWAClient() *openWAClient {
 }
 
 func (c *openWAClient) sendText(ctx context.Context, phone, text, idempotencyKey string) (string, error) {
-	phone, ok := normalizeWhatsAppPhone(phone)
+	target, chatID, _, ok := normalizeWhatsAppTarget(phone)
 	if !ok {
-		return "", &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+		return "", &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number or group id"}
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -82,11 +82,11 @@ func (c *openWAClient) sendText(ctx context.Context, phone, text, idempotencyKey
 		text = string(r[:4096])
 	}
 	if c.dryRun {
-		log.Printf("[whatsapp] dry-run to=%s text=%q", maskPhone(phone), truncateWhatsAppText(text, 160))
+		log.Printf("[whatsapp] dry-run to=%s text=%q", maskPhone(target), truncateWhatsAppText(text, 160))
 		return "dry-run", nil
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"chatId": phone + "@c.us",
+		"chatId": chatID,
 		"text":   text,
 	})
 	u := c.baseURL + "/sessions/" + url.PathEscape(c.sessionID) + "/messages/send-text"
@@ -130,9 +130,9 @@ func (c *openWAClient) sendText(ctx context.Context, phone, text, idempotencyKey
 }
 
 func (c *openWAClient) editText(ctx context.Context, phone, messageID, text string) error {
-	phone, ok := normalizeWhatsAppPhone(phone)
+	target, chatID, _, ok := normalizeWhatsAppTarget(phone)
 	if !ok {
-		return &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+		return &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number or group id"}
 	}
 	messageID = strings.TrimSpace(messageID)
 	text = strings.TrimSpace(text)
@@ -143,11 +143,11 @@ func (c *openWAClient) editText(ctx context.Context, phone, messageID, text stri
 		text = string(r[:4096])
 	}
 	if c.dryRun {
-		log.Printf("[whatsapp] dry-run edit to=%s id=%s text=%q", maskPhone(phone), messageID, truncateWhatsAppText(text, 160))
+		log.Printf("[whatsapp] dry-run edit to=%s id=%s text=%q", maskPhone(target), messageID, truncateWhatsAppText(text, 160))
 		return nil
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"chatId":    phone + "@c.us",
+		"chatId":    chatID,
 		"messageId": messageID,
 		"body":      text,
 	})
@@ -185,20 +185,20 @@ func (c *openWAClient) editText(ctx context.Context, phone, messageID, text stri
 }
 
 func (c *openWAClient) reactMessage(ctx context.Context, phone, messageID, emoji string) error {
-	phone, ok := normalizeWhatsAppPhone(phone)
+	target, chatID, _, ok := normalizeWhatsAppTarget(phone)
 	if !ok {
-		return &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+		return &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number or group id"}
 	}
 	messageID = strings.TrimSpace(messageID)
 	if messageID == "" {
 		return &openWAError{Status: http.StatusBadRequest, Message: "messageId is required"}
 	}
 	if c.dryRun {
-		log.Printf("[whatsapp] dry-run react to=%s id=%s emoji=%q", maskPhone(phone), messageID, emoji)
+		log.Printf("[whatsapp] dry-run react to=%s id=%s emoji=%q", maskPhone(target), messageID, emoji)
 		return nil
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"chatId":    phone + "@c.us",
+		"chatId":    chatID,
 		"messageId": messageID,
 		"emoji":     emoji,
 	})
@@ -236,9 +236,9 @@ func (c *openWAClient) reactMessage(ctx context.Context, phone, messageID, emoji
 }
 
 func (c *openWAClient) replyText(ctx context.Context, phone, quotedMessageID, text string) (string, error) {
-	phone, ok := normalizeWhatsAppPhone(phone)
+	target, chatID, _, ok := normalizeWhatsAppTarget(phone)
 	if !ok {
-		return "", &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number"}
+		return "", &openWAError{Status: http.StatusBadRequest, Message: "invalid phone number or group id"}
 	}
 	quotedMessageID = strings.TrimSpace(quotedMessageID)
 	text = strings.TrimSpace(text)
@@ -249,11 +249,11 @@ func (c *openWAClient) replyText(ctx context.Context, phone, quotedMessageID, te
 		text = string(r[:4096])
 	}
 	if c.dryRun {
-		log.Printf("[whatsapp] dry-run reply to=%s quote=%s text=%q", maskPhone(phone), quotedMessageID, truncateWhatsAppText(text, 160))
+		log.Printf("[whatsapp] dry-run reply to=%s quote=%s text=%q", maskPhone(target), quotedMessageID, truncateWhatsAppText(text, 160))
 		return "dry-run", nil
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"chatId":          phone + "@c.us",
+		"chatId":          chatID,
 		"quotedMessageId": quotedMessageID,
 		"text":            text,
 	})
@@ -441,7 +441,8 @@ func (s *server) handleOpenWAWebhook(w http.ResponseWriter, r *http.Request) {
 		s.applyWhatsAppAck(ctx, messageID, status)
 	case "message.received":
 		body := strings.TrimSpace(toStr(event.Data["body"]))
-		if strings.EqualFold(body, "STOP") || strings.EqualFold(body, "UNSUBSCRIBE") {
+		isGroup, _ := event.Data["isGroup"].(bool)
+		if !isGroup && (strings.EqualFold(body, "STOP") || strings.EqualFold(body, "UNSUBSCRIBE")) {
 			s.stopWhatsAppAlerts(ctx, toStr(event.Data["from"]))
 			break
 		}
