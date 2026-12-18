@@ -266,7 +266,6 @@ func (s *server) handleWhatsAppStoryReview(ctx context.Context, data map[string]
 		return true
 	}
 	filingID := toStr(pending[0]["id"])
-	platformLabel := pitchPlatformLabel(toStr(pending[0]["platform"]))
 	if action == "reject" && reason == "" {
 		if isGroup {
 			sendReply("story_review_help",
@@ -285,21 +284,15 @@ func (s *server) handleWhatsAppStoryReview(ctx context.Context, data map[string]
 		sendReply("story_review_help", err.Error())
 		return true
 	}
-	var msg string
-	if action == "approve" {
-		if isGroup {
-			msg = fmt.Sprintf("Approved (%s): %s\n\nThe reporter has been notified.", platformLabel, title)
-		} else {
+	if !isGroup {
+		var msg string
+		if action == "approve" {
 			msg = fmt.Sprintf("Approved: %s\n\nThe reporter has been notified.", title)
-		}
-	} else {
-		if isGroup {
-			msg = fmt.Sprintf("Denied (%s): %s\nReason: %s\n\nThe reporter has been notified.", platformLabel, title, reason)
 		} else {
 			msg = fmt.Sprintf("Denied: %s\nReason: %s\n\nThe reporter has been notified.", title, reason)
 		}
+		sendReply("story_review_ack", msg)
 	}
-	sendReply("story_review_ack", msg)
 	return true
 }
 

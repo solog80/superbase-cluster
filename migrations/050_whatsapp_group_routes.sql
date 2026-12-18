@@ -53,7 +53,7 @@ VALUES (
   'SALT FM LIVE NEWS BROADCAST',
   ARRAY['live_radio'],
   true,
-  true,
+  false,
   false,
   true,
   true

@@ -301,14 +301,16 @@ func (s *server) handleWhatsAppPitchReview(ctx context.Context, data map[string]
 		sendReply("pitch_review_help", err.Error())
 		return true
 	}
-	title := toStr(pitch["title"])
-	var msg string
-	if next == "approved" {
-		msg = fmt.Sprintf("Approved: %s\n\nThe reporter has been notified.", title)
-	} else {
-		msg = fmt.Sprintf("Denied: %s\nReason: %s\n\nThe reporter has been notified.", title, reason)
+	if !isGroup {
+		title := toStr(pitch["title"])
+		var msg string
+		if next == "approved" {
+			msg = fmt.Sprintf("Approved: %s\n\nThe reporter has been notified.", title)
+		} else {
+			msg = fmt.Sprintf("Denied: %s\nReason: %s\n\nThe reporter has been notified.", title, reason)
+		}
+		sendReply("pitch_review_ack", msg)
 	}
-	sendReply("pitch_review_ack", msg)
 	return true
 }
 
