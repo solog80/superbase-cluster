@@ -141,19 +141,113 @@ func firestoreValue(v any) map[string]any {
 		return map[string]any{"doubleValue": t}
 	case time.Time:
 		return map[string]any{"timestampValue": t.UTC().Format(time.RFC3339)}
+	case []string:
+		values := make([]map[string]any, 0, len(t))
+		for _, item := range t {
+			values = append(values, map[string]any{"stringValue": item})
+		}
+		return map[string]any{"arrayValue": map[string]any{"values": values}}
 	}
 	return map[string]any{"nullValue": nil}
+}
+
+// allowedUserPageTags mirrors the page tags understood by the admin app's
+// page-tag router. Roles stay unchanged; tags only narrow page views.
+var allowedUserPageTags = map[string]bool{
+	"all":             true,
+	"dashboard":       true,
+	"user-management": true,
+	"email-accounts":  true,
+	"news":            true,
+	"pitches":         true,
+	"stories":         true,
+	"earnings":        true,
+	"story-audit":     true,
+	"library":         true,
+	"reporters":       true,
+	"payouts":         true,
+	"appeals":         true,
+	"chat":            true,
+	"ondemand":        true,
+	"broadcast":       true,
+	"radio":           true,
+	"radio-logs":      true,
+	"tv":              true,
+	"tv-logs":         true,
+	"epg":             true,
+	"analytics":       true,
+	"events":          true,
+	"hero-banners":    true,
+	"monetization":    true,
+	"ads":             true,
+	"notifications":   true,
+}
+
+func normalizeUserPageTags(tags []string) ([]string, error) {
+	if len(tags) > 32 {
+		return nil, fmt.Errorf("too many tags")
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		if !allowedUserPageTags[t] {
+			return nil, fmt.Errorf("invalid tag %q", raw)
+		}
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	if seen["all"] {
+		return []string{"all"}, nil
+	}
+	return out, nil
+}
+
+func stringSliceFromAny(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, item := range t {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		if strings.TrimSpace(t) != "" {
+			return []string{t}
+		}
+	}
+	return nil
+}
+
+func userClaimsJSON(role string, tags []string) string {
+	claims := map[string]any{"role": role}
+	if len(tags) > 0 {
+		claims["tags"] = tags
+	}
+	b, _ := json.Marshal(claims)
+	return string(b)
 }
 
 // handleCreateUser mirrors createUser: creates the auth user, sets the role
 // claim, upserts Supabase users and mirrors Firestore.
 func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Email          string `json:"email"`
-		Password       string `json:"password"`
-		Role           string `json:"role"`
-		Phone          string `json:"phone"`
-		WhatsAppAlerts *bool  `json:"whatsappAlerts"`
+		Email          string   `json:"email"`
+		Password       string   `json:"password"`
+		Role           string   `json:"role"`
+		Phone          string   `json:"phone"`
+		WhatsAppAlerts *bool    `json:"whatsappAlerts"`
+		Tags           []string `json:"tags"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body: " + err.Error()})
@@ -166,6 +260,14 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if body.Role != "admin" && body.Role != "moderator" && body.Role != "editor" && body.Role != "reporter" && body.Role != "accounts" && body.Role != "viewer" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid role"})
 		return
+	}
+	tags, err := normalizeUserPageTags(body.Tags)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if body.Role == "admin" && len(tags) == 0 {
+		tags = []string{"all"}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -189,7 +291,7 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims := fmt.Sprintf(`{"role":"%s"}`, body.Role)
+	claims := userClaimsJSON(body.Role, tags)
 	if _, err := s.firebaseAuthRPC(ctx, token, projectID, "/accounts:update", map[string]any{
 		"localId": uid, "customAttributes": claims,
 	}); err != nil {
@@ -197,7 +299,7 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userRow := map[string]any{
-		"email": body.Email, "role": body.Role, "is_admin": body.Role == "admin",
+		"email": body.Email, "role": body.Role, "is_admin": body.Role == "admin", "tags": tags,
 	}
 	if phone, ok := normalizeWhatsAppPhone(body.Phone); ok {
 		userRow["phone"] = phone
@@ -223,7 +325,7 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.firestoreSetUser(ctx, token, projectID, uid, map[string]any{
-		"email": body.Email, "role": body.Role, "isAdmin": body.Role == "admin",
+		"email": body.Email, "role": body.Role, "isAdmin": body.Role == "admin", "tags": tags,
 		"uid": uid, "createdAt": time.Now().UTC(),
 	}); err != nil {
 		log.Printf("[createUser] firestore mirror failed: %v", err)
@@ -235,10 +337,11 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 // handleUpdateUserRole mirrors updateUserRole.
 func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		UserID         string  `json:"userId"`
-		NewRole        string  `json:"newRole"`
-		Phone          *string `json:"phone"`
-		WhatsAppAlerts *bool   `json:"whatsappAlerts"`
+		UserID         string    `json:"userId"`
+		NewRole        string    `json:"newRole"`
+		Phone          *string   `json:"phone"`
+		WhatsAppAlerts *bool     `json:"whatsappAlerts"`
+		Tags           *[]string `json:"tags"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
@@ -255,13 +358,36 @@ func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+
+	var tags []string
+	if body.Tags != nil {
+		var tagErr error
+		tags, tagErr = normalizeUserPageTags(*body.Tags)
+		if tagErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": tagErr.Error()})
+			return
+		}
+	} else if raw, _, err := s.doRest(ctx, "users", url.Values{
+		"select": {"tags"},
+		"id":     {"eq." + url.QueryEscape(body.UserID)},
+		"limit":  {"1"},
+	}); err == nil {
+		var rows []map[string]any
+		if json.Unmarshal(raw, &rows) == nil && len(rows) > 0 {
+			tags = stringSliceFromAny(rows[0]["tags"])
+		}
+	}
+	if body.NewRole == "admin" && len(tags) == 0 {
+		tags = []string{"all"}
+	}
+
 	token, projectID, err := s.firebaseAdminToken(ctx)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 
-	claims := fmt.Sprintf(`{"role":"%s"}`, body.NewRole)
+	claims := userClaimsJSON(body.NewRole, tags)
 	if _, err := s.firebaseAuthRPC(ctx, token, projectID, "/accounts:update", map[string]any{
 		"localId": body.UserID, "customAttributes": claims,
 	}); err != nil {
@@ -270,7 +396,7 @@ func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 	}
 
 	patch := map[string]any{
-		"role": body.NewRole, "is_admin": body.NewRole == "admin",
+		"role": body.NewRole, "is_admin": body.NewRole == "admin", "tags": tags,
 		"updated_at": time.Now().UTC().Format(time.RFC3339),
 	}
 	if body.Phone != nil {
@@ -309,7 +435,7 @@ func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.firestoreSetUser(ctx, token, projectID, body.UserID, map[string]any{
-		"role": body.NewRole, "isAdmin": body.NewRole == "admin", "updatedAt": time.Now().UTC(),
+		"role": body.NewRole, "isAdmin": body.NewRole == "admin", "tags": tags, "updatedAt": time.Now().UTC(),
 	}); err != nil {
 		log.Printf("[updateUserRole] firestore mirror failed: %v", err)
 	}
@@ -422,7 +548,7 @@ func (s *server) upsertSupabaseUserRow(ctx context.Context, uid string, data map
 
 const (
 	osUsersIndex    = "saltmedia-users"
-	userIndexFields = "id,name,email,user_name,profile_image_url,role,is_admin,is_blocked,is_verified,is_anonymous,phone,whatsapp_alerts,whatsapp_opted_out_at,created_at,updated_at"
+	userIndexFields = "id,name,email,user_name,profile_image_url,role,tags,is_admin,is_blocked,is_verified,is_anonymous,phone,whatsapp_alerts,whatsapp_opted_out_at,created_at,updated_at"
 )
 
 func (s *server) syncUserToIndexBestEffort(uid string) {

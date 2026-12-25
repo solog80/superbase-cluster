@@ -149,20 +149,24 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.dispatch)
 
-	s.startScheduler()
-	s.startChatScheduler()
-	s.startNotificationStaleCleanup()
-	s.startSystemEmailPollers()
-	s.startWhatsAppOutbox(runCtx)
-	s.startWhatsAppStoryMedia(runCtx)
-	s.startPaymentMaintenance()
-	s.startStoryDownloader(runCtx)
-	s.startStoryUploadCleanup(runCtx)
-	s.startUserIndexPoller(runCtx)
+	if !getenvBool("GOFN_DISABLE_BACKGROUND", false) {
+		s.startScheduler()
+		s.startChatScheduler()
+		s.startNotificationStaleCleanup()
+		s.startSystemEmailPollers()
+		s.startWhatsAppOutbox(runCtx)
+		s.startWhatsAppStoryMedia(runCtx)
+		s.startPaymentMaintenance()
+		s.startStoryDownloader(runCtx)
+		s.startStoryUploadCleanup(runCtx)
+		s.startUserIndexPoller(runCtx)
 
-	go globalVarnishTracker.StartCleanupLoop(15*time.Second, 120*time.Minute)
-	s.startVarnishSessionHarvester()
-	go startVarnishUDPListener(getenv("VARNISH_LOG_PORT", "8092"))
+		go globalVarnishTracker.StartCleanupLoop(15*time.Second, 120*time.Minute)
+		s.startVarnishSessionHarvester()
+		go startVarnishUDPListener(getenv("VARNISH_LOG_PORT", "8092"))
+	} else {
+		log.Printf("background workers disabled (GOFN_DISABLE_BACKGROUND=1)")
+	}
 
 	port := getenv("PORT", "8080")
 	log.Printf("salt-gofn listening on :%s rest=%s tsdb=%v outbox=%v", port, s.restURL, tsdb != nil, s.outbox != nil)
@@ -987,7 +991,7 @@ func (s *server) handleGetUsersPaginated(w http.ResponseWriter, r *http.Request)
 
 	// No search: page via PostgREST (service role).
 	vals := url.Values{}
-	vals.Set("select", "id,name,email,user_name,role,is_admin,is_blocked,is_verified,is_anonymous,profile_image_url,phone,whatsapp_alerts,whatsapp_opted_out_at,created_at")
+	vals.Set("select", "id,name,email,user_name,role,tags,is_admin,is_blocked,is_verified,is_anonymous,profile_image_url,phone,whatsapp_alerts,whatsapp_opted_out_at,created_at")
 	if hasEmail == "true" {
 		vals.Set("email", "not.is.null")
 	} else if hasEmail == "false" {
