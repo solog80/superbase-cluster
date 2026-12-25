@@ -133,20 +133,21 @@ func parseWhatsAppPitch(body string) (whatsAppPitchDraft, error) {
 }
 
 func parseWhatsAppPlatforms(raw string) []string {
-	raw = strings.ReplaceAll(raw, "&", ",")
-	raw = strings.ReplaceAll(raw, "/", ",")
+	raw = regexp.MustCompile(`(?i)\band\b`).ReplaceAllString(raw, ",")
+	raw = regexp.MustCompile(`[\r\n;/+&]+`).ReplaceAllString(raw, ",")
 	seen := map[string]bool{}
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.ToLower(strings.TrimSpace(part))
+		p = strings.Trim(p, " \t-•*0123456789.)(")
 		switch p {
 		case "tv", "television":
 			p = "tv"
-		case "live tv", "live-tv", "livetv":
+		case "live tv", "live-tv", "livetv", "live_tv":
 			p = "live_tv"
 		case "radio":
 			p = "radio"
-		case "live radio", "live-radio", "liveradio":
+		case "live radio", "live-radio", "liveradio", "live_radio":
 			p = "live_radio"
 		case "website", "web", "article", "articles":
 			p = "website"
@@ -188,6 +189,45 @@ func (s *server) reporterByWhatsAppPhone(ctx context.Context, phone string) (map
 				return rep, nil
 			}
 		}
+	}
+	// Staff and reporters may not have a reporter profile yet (for example an
+	// editor promoted from the Users page). Resolve them from the users table
+	// and create/heal the reporter profile so WhatsApp flows still work.
+	for _, variant := range phoneVariants(normalized) {
+		body, _, err := s.doRest(ctx, "users", url.Values{
+			"select":     {"id,email,role,phone"},
+			"phone":      {"eq." + variant},
+			"role":       {"in.(reporter,editor,admin)"},
+			"is_blocked": {"eq.false"},
+			"limit":      {"1"},
+		})
+		if err != nil {
+			continue
+		}
+		var rows []map[string]any
+		if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
+			continue
+		}
+		user := rows[0]
+		uid := strings.TrimSpace(toStr(user["id"]))
+		role := strings.TrimSpace(toStr(user["role"]))
+		if uid == "" || !isStoryAuthorRole(role) {
+			continue
+		}
+		if err := s.ensureReporterRow(ctx, uid, toStr(user["email"]), role); err != nil {
+			continue
+		}
+		rep, err := s.fetchReporter(ctx, uid)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(toStr(rep["phone"])) == "" {
+			rep["phone"] = normalized
+		}
+		if rep["whatsapp_alerts"] == nil {
+			rep["whatsapp_alerts"] = true
+		}
+		return rep, nil
 	}
 	return nil, fmt.Errorf("no active reporter for this phone")
 }

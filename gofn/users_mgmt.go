@@ -217,7 +217,7 @@ func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			s.queueWhatsAppContactCard("staff", uid, phone)
 		}
 	}
-	if body.Role == "reporter" {
+	if isStoryAuthorRole(body.Role) {
 		if err := s.ensureReporterRow(ctx, uid, body.Email, body.Role); err != nil {
 			log.Printf("[createUser] reporter profile failed: %v", err)
 		}
@@ -303,7 +303,7 @@ func (s *server) handleUpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		}
 		s.queueWhatsAppContactCard("staff", body.UserID, phone)
 	}
-	if body.NewRole == "reporter" {
+	if isStoryAuthorRole(body.NewRole) {
 		if err := s.ensureReporterRow(ctx, body.UserID, "", body.NewRole); err != nil {
 			log.Printf("[updateUserRole] reporter profile failed: %v", err)
 		}
@@ -422,7 +422,7 @@ func (s *server) upsertSupabaseUserRow(ctx context.Context, uid string, data map
 
 const (
 	osUsersIndex    = "saltmedia-users"
-	userIndexFields = "id,name,email,user_name,profile_image_url,role,is_admin,is_blocked,is_verified,is_anonymous,created_at,updated_at"
+	userIndexFields = "id,name,email,user_name,profile_image_url,role,is_admin,is_blocked,is_verified,is_anonymous,phone,whatsapp_alerts,whatsapp_opted_out_at,created_at,updated_at"
 )
 
 func (s *server) syncUserToIndexBestEffort(uid string) {
@@ -743,4 +743,75 @@ func (s *server) osBulkDeleteUsers(ctx context.Context, ids []string) error {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
+}
+
+func (s *server) handleRegisterGoogleUser(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		UID      string `json:"uid"`
+		Email    string `json:"email"`
+		Name     string `json:"name"`
+		PhotoURL string `json:"photoUrl"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
+		return
+	}
+	in.UID = strings.TrimSpace(in.UID)
+	in.Email = strings.TrimSpace(strings.ToLower(in.Email))
+	if in.UID == "" || in.Email == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "uid and email are required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	body, _, err := s.doRest(ctx, "users", url.Values{
+		"select": {"id,email,name,role"},
+		"id":     {"eq." + in.UID},
+		"limit":  {"1"},
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	var rows []map[string]any
+	_ = json.Unmarshal(body, &rows)
+	if len(rows) > 0 {
+		role := strings.TrimSpace(toStr(rows[0]["role"]))
+		if role == "" {
+			role = "viewer"
+			_ = s.restPatch(ctx, "users", "id=eq."+url.QueryEscape(in.UID), map[string]any{"role": role, "updated_at": time.Now().UTC().Format(time.RFC3339)})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"role": role, "created": false})
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	row := map[string]any{
+		"id":          in.UID,
+		"email":       in.Email,
+		"name":        strings.TrimSpace(in.Name),
+		"role":        "viewer",
+		"is_admin":    false,
+		"is_verified": true,
+		"created_at":  now,
+		"updated_at":  now,
+	}
+	if strings.TrimSpace(in.PhotoURL) != "" {
+		row["profile_image_url"] = strings.TrimSpace(in.PhotoURL)
+	}
+	if err := s.restPostRow(ctx, "users", row); err != nil {
+		// A concurrent request may have inserted the user; check once more.
+		if b, _, e := s.doRest(ctx, "users", url.Values{"select": {"role"}, "id": {"eq." + in.UID}, "limit": {"1"}}); e == nil {
+			var existing []map[string]any
+			if json.Unmarshal(b, &existing) == nil && len(existing) > 0 {
+				writeJSON(w, http.StatusOK, map[string]any{"role": toStr(existing[0]["role"]), "created": false})
+				return
+			}
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	s.syncUserToIndexBestEffort(in.UID)
+	writeJSON(w, http.StatusCreated, map[string]any{"role": "viewer", "created": true})
 }

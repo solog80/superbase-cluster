@@ -53,8 +53,8 @@ func (in *compensationPlanInput) row() (map[string]any, error) {
 	if planType == "" {
 		planType = "per_story"
 	}
-	if planType != "per_story" && planType != "threshold" {
-		return nil, fmt.Errorf("planType must be per_story or threshold")
+	if planType != "per_story" && planType != "threshold" && planType != "permanent" {
+		return nil, fmt.Errorf("planType must be per_story, threshold or permanent")
 	}
 	quotaBasis := strings.TrimSpace(in.QuotaBasis)
 	if quotaBasis == "" {
@@ -64,8 +64,11 @@ func (in *compensationPlanInput) row() (map[string]any, error) {
 		return nil, fmt.Errorf("quotaBasis must be count or weight")
 	}
 	threshold := in.MonthlyBaseStories
-	if threshold <= 0 {
+	if planType != "permanent" && threshold <= 0 {
 		threshold = 60
+	}
+	if planType == "permanent" && threshold < 0 {
+		threshold = 0
 	}
 	tvRate := in.TVRate
 	if tvRate < 0 {
@@ -223,6 +226,15 @@ func (s *server) defaultPlanID(ctx context.Context) string {
 		return rows[0].ID
 	}
 	return ""
+}
+
+func isPermanentPlan(plan map[string]any) bool {
+	return plan != nil && toStr(plan["plan_type"]) == "permanent"
+}
+
+func reporterIsPermanent(reporter map[string]any) bool {
+	plan, _ := reporter["compensation_plans"].(map[string]any)
+	return isPermanentPlan(plan)
 }
 
 // ─────────────────────────── Statements ────────────────────────────
@@ -570,6 +582,10 @@ func (s *server) handleMyPayout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "not an active reporter"})
 		return
 	}
+	if reporterIsPermanent(reporter) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permanent staff are paid a salary and do not have earnings statements"})
+		return
+	}
 
 	live, err := s.computeStatementFields(ctx, reporter, start, end)
 	if err != nil {
@@ -652,6 +668,9 @@ func (s *server) handleGenerateStatements(w http.ResponseWriter, r *http.Request
 	statements := make([]map[string]any, 0, len(reporters))
 	errors := map[string]string{}
 	for _, reporter := range reporters {
+		if reporterIsPermanent(reporter) {
+			continue
+		}
 		st, err := s.computeStatement(ctx, reporter, start, end)
 		if err != nil {
 			errors[toStr(reporter["id"])] = err.Error()
@@ -816,6 +835,9 @@ func (s *server) handleListPayoutEstimates(w http.ResponseWriter, r *http.Reques
 	rows := make([]map[string]any, 0, len(reporters))
 	errors := map[string]string{}
 	for _, reporter := range reporters {
+		if reporterIsPermanent(reporter) {
+			continue
+		}
 		fields, err := s.computeStatementFields(ctx, reporter, start, end)
 		if err != nil {
 			errors[toStr(reporter["id"])] = err.Error()

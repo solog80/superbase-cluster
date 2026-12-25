@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // ──────────────── SMS — TV-station Windows gateway agent endpoints ────────────────
@@ -54,7 +59,7 @@ func (s *server) handleSMSInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.From = strings.TrimSpace(body.From)
-	body.Text = strings.TrimSpace(body.Text)
+	body.Text = strings.TrimSpace(decodeUCS2HexIfNeeded(strings.TrimSpace(body.Text)))
 	if body.From == "" || body.To == "" || body.Text == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "from, to, and text are required"})
 		return
@@ -282,4 +287,50 @@ func atoiSafe(v string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// decodeUCS2HexIfNeeded detects raw UTF-16BE / UCS-2 hex payloads emitted by
+// GSM modems in TEXT mode (AT+CMGF=1) when an SMS contains emojis or other
+// non-GSM-7 characters, and decodes them to UTF-8. Normal text, phone numbers,
+// and numeric transaction IDs are returned untouched.
+func decodeUCS2HexIfNeeded(s string) string {
+	if len(s) < 8 || len(s)%4 != 0 {
+		return s
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw)%2 != 0 {
+		return s
+	}
+
+	u16 := make([]uint16, len(raw)/2)
+	for i := range u16 {
+		u16[i] = binary.BigEndian.Uint16(raw[2*i : 2*i+2])
+	}
+	runes := utf16.Decode(u16)
+	if len(runes) == 0 {
+		return s
+	}
+
+	likelyCount := 0
+	for _, r := range runes {
+		if r == utf8.RuneError {
+			return s
+		}
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || (r >= 0x7F && r <= 0x9F) {
+			return s
+		}
+		// Printable ASCII, Latin-1 supplement, common punctuation/arrows, or emoji/symbols.
+		if (r >= 0x20 && r <= 0x7E) || r == '\n' || r == '\r' || r == '\t' ||
+			(r >= 0x00A0 && r <= 0x024F) || (r >= 0x2000 && r <= 0x27BF) ||
+			r >= 0x1F000 || unicode.Is(unicode.Variation_Selector, r) || r == 0x200D {
+			likelyCount++
+		}
+	}
+
+	// Require at least 80% plausible SMS characters so numeric IDs like "2026122412345678"
+	// (which decode to arbitrary BMP code points) are never misidentified.
+	if likelyCount*5 < len(runes)*4 {
+		return s
+	}
+	return string(runes)
 }

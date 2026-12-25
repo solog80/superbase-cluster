@@ -35,6 +35,10 @@ func pitchPlatformLabel(p string) string {
 // queuePitchCreatedEmail notifies every admin/editor that a new pitch was
 // submitted or assigned. It runs in the background and never blocks creation.
 func (s *server) queuePitchCreatedEmail(actorID, reporterID, pitchID, title, summary, brief, priority, dueDate, status string, platforms []string) {
+	if isInternalTestTitle(title) {
+		log.Printf("[pitch-email] skipped trial/demo pitch=%s title=%q", pitchID, title)
+		return
+	}
 	go func() {
 		if s.mail == nil {
 			log.Printf("[pitch-email] SMTP not configured; skipped pitch=%s", pitchID)

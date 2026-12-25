@@ -295,7 +295,7 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleDeleteNewsImage(w, r)
-	case "createUser", "updateUserRole", "deleteUser", "getUsersPaginated":
+	case "createUser", "updateUserRole", "deleteUser", "getUsersPaginated", "registerGoogleUser":
 		if !s.isServiceKey(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"success": false, "error": "Unauthorized: Admin access required"})
 			return
@@ -309,6 +309,8 @@ func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
 			s.handleDeleteUser(w, r)
 		case "getUsersPaginated":
 			s.handleGetUsersPaginated(w, r)
+		case "registerGoogleUser":
+			s.handleRegisterGoogleUser(w, r)
 		}
 	case "getAdMobile":
 		s.handleGetAdMobile(w, r)

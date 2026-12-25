@@ -48,6 +48,10 @@ func renderStorySubmittedEmail(storyID, reporterName, title, storyDate, summary 
 }
 
 func (s *server) queueStorySubmittedEmail(storyID, actorID, title, storyDate, summary string, platforms []string) {
+	if isInternalTestTitle(title) {
+		log.Printf("[story-submitted-email] skipped trial/demo story=%s title=%q", storyID, title)
+		return
+	}
 	go func() {
 		if s.mail == nil {
 			log.Printf("[story-submitted-email] SMTP not configured; skipped story=%s", storyID)

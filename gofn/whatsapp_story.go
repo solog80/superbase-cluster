@@ -155,6 +155,8 @@ func (s *server) sendWhatsAppStoryPrompt(ctx context.Context, reporterID, phone,
 	switch step {
 	case "platforms":
 		body = "Which platforms?\nReply with TV, Radio, Website, Social, Live TV or Live Radio.\n\nReply CANCEL to stop."
+	case "program":
+		body = "Which show / program was the Live TV or Live Radio story done for?\n\nReply CANCEL to stop."
 	case "script":
 		body = "Send the script for TV/Radio/Social.\n\nReply CANCEL to stop."
 	case "article":
@@ -304,6 +306,7 @@ func (s *server) startWhatsAppStoryFromPitch(ctx context.Context, reporter map[s
 	pitchID := strings.TrimSpace(toStr(pitch["id"]))
 	title := truncateWhatsAppText(strings.TrimSpace(toStr(pitch["title"])), 300)
 	summary := strings.TrimSpace(toStr(pitch["summary"]))
+	brief := strings.TrimSpace(toStr(pitch["brief"]))
 	platforms := parseWhatsAppPlatforms(strings.Join(toStringSlice(pitch["platforms"]), ","))
 	storyDate := todayEAT()
 
@@ -324,7 +327,7 @@ func (s *server) startWhatsAppStoryFromPitch(ctx context.Context, reporter map[s
 		return true
 	}
 
-	id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, summary, storyDate, platforms)
+	id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, summary, brief, storyDate, platforms)
 	if err != nil {
 		log.Printf("[whatsapp-story] pitch draft failed reporter=%s pitch=%s: %v", reporterID, pitchID, err)
 		s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
@@ -346,6 +349,8 @@ func (s *server) startWhatsAppStoryFromPitch(ctx context.Context, reporter map[s
 	}
 	var stepPrompt string
 	switch next {
+	case "program":
+		stepPrompt = "Which show / program was the Live TV or Live Radio story done for?"
 	case "script":
 		stepPrompt = "Send the script for TV/Radio/Social."
 	case "article":
@@ -388,7 +393,7 @@ func (s *server) startWhatsAppStoryFlow(ctx context.Context, reporter map[string
 func storyNeedsScript(platforms []string) bool {
 	for _, p := range platforms {
 		switch p {
-		case "tv", "live_tv", "radio", "live_radio", "social":
+		case "tv", "radio", "social":
 			return true
 		}
 	}
@@ -404,21 +409,79 @@ func storyNeedsArticle(platforms []string) bool {
 	return false
 }
 
+func storyHasLivePlatform(platforms []string) bool {
+	for _, p := range platforms {
+		if p == "live_tv" || p == "live_radio" {
+			return true
+		}
+	}
+	return false
+}
+
+func storyLiveOnly(platforms []string) bool {
+	if len(platforms) == 0 {
+		return false
+	}
+	for _, p := range platforms {
+		if p != "live_tv" && p != "live_radio" {
+			return false
+		}
+	}
+	return true
+}
+
+func storyNeedsRecordedMedia(platforms []string) bool {
+	for _, p := range platforms {
+		switch p {
+		case "tv", "radio", "social":
+			return true
+		}
+	}
+	return false
+}
+
 func firstStoryContentStep(platforms []string) string {
+	if storyHasLivePlatform(platforms) {
+		return "program"
+	}
 	if storyNeedsScript(platforms) {
 		return "script"
 	}
 	if storyNeedsArticle(platforms) {
 		return "article"
 	}
-	return "media"
+	if storyNeedsRecordedMedia(platforms) {
+		return "media"
+	}
+	return "confirm"
 }
 
 func afterStoryScript(platforms []string) string {
 	if storyNeedsArticle(platforms) {
 		return "article"
 	}
-	return "media"
+	if storyNeedsRecordedMedia(platforms) {
+		return "media"
+	}
+	return "confirm"
+}
+
+func afterStoryArticle(platforms []string) string {
+	if storyNeedsRecordedMedia(platforms) {
+		return "media"
+	}
+	return "confirm"
+}
+
+func (s *server) sendWhatsAppStoryNextStep(ctx context.Context, reporterID, phone, sourceID, step, title string, platforms []string, storyDate, storyID string) {
+	if step == "confirm" {
+		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "confirm"})
+		ready, _, _, _ := s.whatsAppStoryMediaStatus(ctx, storyID)
+		s.sendStorySubmitPrompt(ctx, reporterID, phone, sourceID, title, platforms, storyDate, storyID, ready)
+		return
+	}
+	_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": step})
+	s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, step, title)
 }
 
 func whatsAppStoryHTML(text string) string {
@@ -588,12 +651,14 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 			return true
 		}
 		summary := ""
+		brief := ""
 		if pitchID := strings.TrimSpace(toStr(session["pitch_id"])); pitchID != "" {
 			if p, err := s.pitchByID(ctx, pitchID); err == nil {
 				summary = strings.TrimSpace(toStr(p["summary"]))
+				brief = strings.TrimSpace(toStr(p["brief"]))
 			}
 		}
-		id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, summary, storyDate, platforms)
+		id, err := s.createWhatsAppStoryDraft(ctx, reporterID, title, summary, brief, storyDate, platforms)
 		if err != nil {
 			log.Printf("[whatsapp-story] draft failed reporter=%s: %v", reporterID, err)
 			s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
@@ -602,10 +667,38 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 		}
 		next := firstStoryContentStep(platforms)
 		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{
-			"step": next, "title": title, "platforms": platforms, "story_id": id, "story_date": storyDate,
+			"title": title, "platforms": platforms, "story_id": id, "story_date": storyDate,
 		})
-		s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, next, title)
+		s.sendWhatsAppStoryNextStep(ctx, reporterID, phone, sourceID, next, title, platforms, storyDate, id)
+	case "program":
+		show := truncateWhatsAppText(strings.TrimSpace(text), 160)
+		if show == "" {
+			s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "program", title)
+			return true
+		}
+		_ = s.restPatch(ctx, "stories", "id=eq."+url.QueryEscape(storyID), map[string]any{"program": show})
+		next := "confirm"
+		if st, err := s.storyByID(ctx, storyID); err == nil {
+			scriptText := strings.TrimSpace(stripHTML(toStr(st["script_html"])))
+			webText := strings.TrimSpace(stripHTML(toStr(st["web_article_html"])))
+			switch {
+			case storyNeedsScript(platforms) && scriptText == "":
+				next = "script"
+			case storyNeedsArticle(platforms) && webText == "":
+				next = "article"
+			case storyNeedsRecordedMedia(platforms):
+				next = "media"
+			}
+		} else if storyNeedsScript(platforms) {
+			next = "script"
+		}
+		s.sendWhatsAppStoryNextStep(ctx, reporterID, phone, sourceID, next, title, platforms, storyDate, storyID)
 	case "script":
+		if storyLiveOnly(platforms) {
+			_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "confirm"})
+			session["step"] = "confirm"
+			return s.advanceWhatsAppStory(ctx, reporter, session, chatID, sourceID, text)
+		}
 		script := strings.TrimSpace(text)
 		if script == "" {
 			s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "script", title)
@@ -613,8 +706,7 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 		}
 		_ = s.restPatch(ctx, "stories", "id=eq."+url.QueryEscape(storyID), map[string]any{"script_html": whatsAppStoryHTML(script)})
 		next := afterStoryScript(platforms)
-		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": next})
-		s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, next, title)
+		s.sendWhatsAppStoryNextStep(ctx, reporterID, phone, sourceID, next, title, platforms, storyDate, storyID)
 	case "article":
 		article := strings.TrimSpace(text)
 		if article == "" {
@@ -622,8 +714,8 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 			return true
 		}
 		_ = s.restPatch(ctx, "stories", "id=eq."+url.QueryEscape(storyID), map[string]any{"web_article_html": whatsAppStoryHTML(article)})
-		_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "media"})
-		s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "media", title)
+		next := afterStoryArticle(platforms)
+		s.sendWhatsAppStoryNextStep(ctx, reporterID, phone, sourceID, next, title, platforms, storyDate, storyID)
 	case "media":
 		if urls := extractWhatsAppMediaURLs(text); len(urls) > 0 {
 			s.handleWhatsAppStoryMediaLinks(ctx, reporterID, phone, storyID, sourceID, urls, false)
@@ -667,6 +759,21 @@ func (s *server) advanceWhatsAppStory(ctx context.Context, reporter map[string]a
 				return true
 			}
 			if err := s.submitWhatsAppStory(ctx, reporterID, storyID); err != nil {
+				if strings.Contains(err.Error(), "which show") {
+					_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "program"})
+					s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "program", title)
+					return true
+				}
+				if strings.Contains(strings.ToLower(err.Error()), "script") {
+					_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "script"})
+					s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "script", title)
+					return true
+				}
+				if strings.Contains(strings.ToLower(err.Error()), "article") {
+					_ = s.patchWhatsAppStorySession(ctx, reporterID, map[string]any{"step": "article"})
+					s.sendWhatsAppStoryPrompt(ctx, reporterID, phone, sourceID, "article", title)
+					return true
+				}
 				s.insertWhatsAppOutbox(ctx, "reporter", reporterID, phone, "story_flow",
 					err.Error()+"\n\nYou can send the missing video/file or paste a public video link right here, or reply SAVE to finish in the app.",
 					"story-flow-submit-error:"+sourceID, map[string]any{"step": "confirm"})
@@ -693,6 +800,13 @@ func (s *server) sendStorySubmitPrompt(ctx context.Context, reporterID, phone, s
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Summary:\nTitle: %s\nPlatforms: %s\nDate: %s\n", title, strings.Join(labels, ", "), storyDate)
+	if storyID != "" {
+		if st, err := s.storyByID(ctx, storyID); err == nil {
+			if show := strings.TrimSpace(toStr(st["program"])); show != "" {
+				fmt.Fprintf(&b, "Show / Program: %s\n", show)
+			}
+		}
+	}
 	if mediaCount > 0 {
 		fmt.Fprintf(&b, "Media: %d ready file(s)\n", mediaCount)
 	}
@@ -768,7 +882,7 @@ func (s *server) cancelWhatsAppStory(ctx context.Context, reporter map[string]an
 		"Story cancelled.", "story-flow-cancelled:"+sourceID, map[string]any{"step": "cancelled"})
 }
 
-func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, summary, storyDate string, platforms []string) (string, error) {
+func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, summary, brief, storyDate string, platforms []string) (string, error) {
 	reporter, err := s.fetchReporter(ctx, actorID)
 	if err != nil {
 		if e := s.ensureReporterRow(ctx, actorID, "", "reporter"); e != nil {
@@ -786,6 +900,7 @@ func (s *server) createWhatsAppStoryDraft(ctx context.Context, actorID, title, s
 		"reporter_id":      actorID,
 		"title":            title,
 		"summary":          summary,
+		"brief":            brief,
 		"script_html":      "",
 		"web_article_html": "",
 		"story_date":       storyDate,
@@ -931,21 +1046,28 @@ func (s *server) submitWhatsAppStory(ctx context.Context, actorID, storyID strin
 			}
 		}
 	}
-	needsScript, needsArticle, needsTV, needsRadio, needsSocial := false, false, false, false, false
+	needsScript, needsArticle, needsTV, needsRadio, needsSocial, needsLiveProgram := false, false, false, false, false, false
 	if filings, ok := story["story_filings"].([]any); ok {
 		for _, raw := range filings {
 			f, _ := raw.(map[string]any)
 			switch toStr(f["platform"]) {
-			case "tv", "live_tv":
+			case "tv":
 				needsTV, needsScript = true, true
-			case "radio", "live_radio":
+			case "live_tv":
+				needsLiveProgram = true
+			case "radio":
 				needsRadio, needsScript = true, true
+			case "live_radio":
+				needsLiveProgram = true
 			case "social":
 				needsSocial, needsScript = true, true
 			case "website":
 				needsArticle = true
 			}
 		}
+	}
+	if needsLiveProgram && strings.TrimSpace(toStr(story["program"])) == "" {
+		return fmt.Errorf("Tell us which show the Live TV or Live Radio story was done for before submitting.")
 	}
 	if needsTV && !hasVideo {
 		return fmt.Errorf("TV stories need a ready video.")

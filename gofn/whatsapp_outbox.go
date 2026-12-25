@@ -294,6 +294,10 @@ func (s *server) queueStoryReviewWhatsApp(storyID, reporterID, actorID, platform
 }
 
 func (s *server) queuePitchCreatedWhatsApp(actorID, reporterID, pitchID, title, summary, priority, dueDate, status string, platforms []string, event string) {
+	if isInternalTestTitle(title) {
+		log.Printf("[whatsapp-pitch] skipped trial/demo alert pitch=%s title=%q", pitchID, title)
+		return
+	}
 	go func() {
 		if s.wa == nil {
 			return
@@ -440,7 +444,7 @@ func (s *server) queueReporterInviteWhatsApp(inviteID, name, phone, link, expire
 			roleArticle = "an"
 		}
 		var text strings.Builder
-		fmt.Fprintf(&text, "Salt Media News Desk\n\nHi %s, you have been invited to join Salt Media's Story Desk as %s %s.\n\nSign in with Google using this email address to accept:\n%s\n\nThe invite expires on %s.", name, roleArticle, roleLabel, link, expires)
+		fmt.Fprintf(&text, "Salt Media News Desk\n\nHi %s, you have been invited to join Salt Media's Story Desk as %s %s.\n\nOpen this link and sign in with Google to accept:\n%s\n\nThe invite expires on %s.", name, roleArticle, roleLabel, link, expires)
 		s.insertWhatsAppOutbox(ctx, "invite", inviteID, phone, "reporter_invite", text.String(), "invite:"+inviteID, map[string]any{"invite_id": inviteID})
 	}()
 }
@@ -505,6 +509,10 @@ func isInteractiveWhatsAppTemplate(key string) bool {
 }
 
 func (s *server) queueStorySubmittedWhatsApp(storyID, actorID, title, storyDate, summary string, platforms []string) {
+	if isInternalTestTitle(title) {
+		log.Printf("[whatsapp-story] skipped trial/demo alert story=%s title=%q", storyID, title)
+		return
+	}
 	go func() {
 		if s.wa == nil {
 			return

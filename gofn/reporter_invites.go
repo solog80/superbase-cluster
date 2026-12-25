@@ -53,9 +53,17 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 	in.Email = strings.TrimSpace(strings.ToLower(in.Email))
 	in.FullName = strings.TrimSpace(in.FullName)
 	in.PlanID = strings.TrimSpace(in.PlanID)
-	if in.Email == "" || !validEmail(in.Email) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "a valid email is required"})
+	phoneNormalized, phoneOK := normalizeWhatsAppPhone(in.Phone)
+	if in.Email != "" && !validEmail(in.Email) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "valid email is required (or leave it empty and provide a WhatsApp phone number)"})
 		return
+	}
+	if in.Email == "" && !phoneOK {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "provide an email or a valid WhatsApp phone number"})
+		return
+	}
+	if phoneOK {
+		in.Phone = phoneNormalized
 	}
 	if in.FullName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "full name is required"})
@@ -85,7 +93,7 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 	}
 	row := map[string]any{
 		"id":                        newUUID(),
-		"email":                     in.Email,
+		"email":                     nullIfEmpty(in.Email),
 		"token":                     token,
 		"full_name":                 in.FullName,
 		"phone":                     strings.TrimSpace(in.Phone),
@@ -116,7 +124,9 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 	base := strings.TrimSuffix(getenv("STORIES_APP_URL", "https://admin.saltmedia.ug"), "/")
 	link := base + "/invite?token=" + url.QueryEscape(token)
 	emailSent := false
-	if s.mail == nil {
+	if in.Email == "" {
+		log.Printf("[reporter-invite] phone-only invite link generated for %s", maskPhone(in.Phone))
+	} else if s.mail == nil {
 		log.Printf("[reporter-invite] SMTP not configured; link generated for %s", in.Email)
 	} else {
 		roleLabel := "reporter"
@@ -147,7 +157,7 @@ func (s *server) handleCreateReporterInvite(w http.ResponseWriter, r *http.Reque
 			inviteRole,
 		)
 	}
-	log.Printf("[reporter-invite] created id=%s email=%s email_sent=%v", row["id"], in.Email, emailSent)
+	log.Printf("[reporter-invite] created id=%s email=%s phone=%s email_sent=%v", row["id"], in.Email, maskPhone(in.Phone), emailSent)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"success":        true,
 		"invitationId":   row["id"],
@@ -258,7 +268,7 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusGone, map[string]any{"error": "this invite has expired"})
 		return
 	}
-	if !strings.EqualFold(toStr(inv["email"]), in.Email) {
+	if invitedEmail := strings.TrimSpace(toStr(inv["email"])); invitedEmail != "" && !strings.EqualFold(invitedEmail, in.Email) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "sign in with the Google account matching the invited email address"})
 		return
 	}
@@ -295,19 +305,36 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 		"role":     inviteRole,
 		"is_admin": false,
 	}
+	if phone, ok := normalizeWhatsAppPhone(toStr(inv["phone"])); ok {
+		userPatch["phone"] = phone
+	}
+	if alerts, _ := inv["whatsapp_alerts"].(bool); alerts {
+		userPatch["whatsapp_alerts"] = true
+		userPatch["whatsapp_opted_out_at"] = nil
+	} else if _, has := inv["whatsapp_alerts"]; has {
+		userPatch["whatsapp_alerts"] = false
+	}
 	if strings.TrimSpace(in.PhotoURL) != "" {
 		userPatch["profile_image_url"] = strings.TrimSpace(in.PhotoURL)
 	}
-	_ = s.upsertSupabaseUserRow(ctx, in.UID, userPatch)
+	if err := s.upsertSupabaseUserRow(ctx, in.UID, userPatch); err != nil {
+		log.Printf("[reporter-invite] claim user sync failed uid=%s email=%s: %v", in.UID, in.Email, err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not update user profile: " + err.Error()})
+		return
+	}
 
 	if err := s.ensureReporterRow(ctx, in.UID, in.Email, inviteRole); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not create reporter profile: " + err.Error()})
 		return
 	}
+	reporterPhone := toStr(inv["phone"])
+	if normalized, ok := normalizeWhatsAppPhone(reporterPhone); ok {
+		reporterPhone = normalized
+	}
 	reporterPatch := map[string]any{
 		"full_name":                 toStr(inv["full_name"]),
 		"email":                     in.Email,
-		"phone":                     toStr(inv["phone"]),
+		"phone":                     reporterPhone,
 		"employee_code":             nilOrJSON(inv["employee_code"]),
 		"default_tv_weight":         toFloat(inv["default_tv_weight"]),
 		"default_radio_weight":      toFloat(inv["default_radio_weight"]),
@@ -321,6 +348,9 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 		"joomla_author_id":          nilOrJSON(inv["joomla_author_id"]),
 		"joomla_author_name":        nilOrJSON(inv["joomla_author_name"]),
 	}
+	if alerts, _ := inv["whatsapp_alerts"].(bool); alerts {
+		reporterPatch["whatsapp_opted_out_at"] = nil
+	}
 	if pid := toStr(inv["plan_id"]); pid != "" {
 		reporterPatch["plan_id"] = pid
 	}
@@ -331,10 +361,14 @@ func (s *server) handleClaimReporterInvite(w http.ResponseWriter, r *http.Reques
 	if alerts, _ := inv["whatsapp_alerts"].(bool); alerts {
 		s.queueWhatsAppContactCard("reporter", in.UID, toStr(inv["phone"]))
 	}
-	if err := s.restPatch(ctx, "reporter_invitations", "id=eq."+url.QueryEscape(toStr(inv["id"])), map[string]any{
+	invitePatch := map[string]any{
 		"claimed_at":  time.Now().UTC().Format(time.RFC3339),
 		"claimed_uid": in.UID,
-	}); err != nil {
+	}
+	if strings.TrimSpace(toStr(inv["email"])) == "" {
+		invitePatch["email"] = in.Email
+	}
+	if err := s.restPatch(ctx, "reporter_invitations", "id=eq."+url.QueryEscape(toStr(inv["id"])), invitePatch); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "could not mark invite used: " + err.Error()})
 		return
 	}

@@ -159,6 +159,7 @@ type reporterInput struct {
 	Email                  string   `json:"email"`
 	Phone                  string   `json:"phone"`
 	EmployeeCode           string   `json:"employeeCode"`
+	PlanID                 string   `json:"planId"`
 	DefaultTVWeight        *float64 `json:"defaultTvWeight"`
 	DefaultRadioWeight     *float64 `json:"defaultRadioWeight"`
 	DefaultWebsiteWeight   *float64 `json:"defaultWebsiteWeight"`
@@ -202,6 +203,9 @@ func (in *reporterInput) row() map[string]any {
 		"default_live_tv_weight":    liveTV,
 		"default_live_radio_weight": liveRadio,
 		"active":                    active,
+	}
+	if pid := strings.TrimSpace(in.PlanID); pid != "" {
+		row["plan_id"] = pid
 	}
 	if in.IsReporter != nil {
 		row["is_reporter"] = *in.IsReporter
@@ -256,6 +260,7 @@ func (s *server) handleCreateReporter(w http.ResponseWriter, r *http.Request) {
 	if in.WhatsAppAlerts != nil && *in.WhatsAppAlerts {
 		s.queueWhatsAppContactCard("reporter", in.ID, toStr(row["phone"]))
 	}
+	s.syncReporterSettingsToUser(ctx, in.ID, in)
 
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "reporter": row})
 }
@@ -282,7 +287,30 @@ func (s *server) handleUpdateReporter(w http.ResponseWriter, r *http.Request) {
 	if in.WhatsAppAlerts != nil && *in.WhatsAppAlerts {
 		s.queueWhatsAppContactCard("reporter", in.ID, toStr(row["phone"]))
 	}
+	s.syncReporterSettingsToUser(ctx, in.ID, in)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+func (s *server) syncReporterSettingsToUser(ctx context.Context, id string, in reporterInput) {
+	patch := map[string]any{}
+	phone := strings.TrimSpace(in.Phone)
+	if normalized, ok := normalizeWhatsAppPhone(phone); ok {
+		patch["phone"] = normalized
+	} else if phone == "" {
+		patch["phone"] = nil
+	}
+	if in.WhatsAppAlerts != nil {
+		patch["whatsapp_alerts"] = *in.WhatsAppAlerts
+		if *in.WhatsAppAlerts {
+			patch["whatsapp_opted_out_at"] = nil
+		}
+	}
+	if len(patch) == 0 {
+		return
+	}
+	if err := s.restPatch(ctx, "users", "id=eq."+url.QueryEscape(id), patch); err != nil {
+		log.Printf("[reporter] user sync failed id=%s: %v", id, err)
+	}
 }
 
 // ensureReporterRow creates or heals a reporter profile after a Firebase user is
@@ -296,16 +324,24 @@ func (s *server) ensureReporterRow(ctx context.Context, id, email, role string) 
 	// Resolve name/email/role from the users row. The database role is the
 	// source of truth for the active-reporter flag; a stale Firebase role claim
 	// must not flip an admin/editor into an active reporter.
+	userPhone := ""
+	var userAlerts *bool
+	userOptedOut := ""
+	hasUser := false
 	if b, _, e := s.doRest(ctx, "users", url.Values{
-		"select": {"email,name,role"},
+		"select": {"email,name,role,phone,whatsapp_alerts,whatsapp_opted_out_at"},
 		"id":     {"eq." + id},
 	}); e == nil {
 		var rows []struct {
-			Email *string `json:"email"`
-			Name  *string `json:"name"`
-			Role  *string `json:"role"`
+			Email              *string `json:"email"`
+			Name               *string `json:"name"`
+			Role               *string `json:"role"`
+			Phone              *string `json:"phone"`
+			WhatsAppAlerts     *bool   `json:"whatsapp_alerts"`
+			WhatsAppOptedOutAt *string `json:"whatsapp_opted_out_at"`
 		}
 		if json.Unmarshal(b, &rows) == nil && len(rows) == 1 {
+			hasUser = true
 			if rows[0].Email != nil && email == "" {
 				email = *rows[0].Email
 			}
@@ -314,6 +350,13 @@ func (s *server) ensureReporterRow(ctx context.Context, id, email, role string) 
 			}
 			if rows[0].Role != nil && *rows[0].Role != "" {
 				userRole = *rows[0].Role
+			}
+			if rows[0].Phone != nil {
+				userPhone = strings.TrimSpace(*rows[0].Phone)
+			}
+			userAlerts = rows[0].WhatsAppAlerts
+			if rows[0].WhatsAppOptedOutAt != nil {
+				userOptedOut = strings.TrimSpace(*rows[0].WhatsAppOptedOutAt)
 			}
 		}
 	}
@@ -329,15 +372,19 @@ func (s *server) ensureReporterRow(ctx context.Context, id, email, role string) 
 	activeReporter := userRole == "reporter"
 
 	body, _, err := s.doRest(ctx, "reporters", url.Values{
-		"select": {"id,full_name,email,is_reporter"},
+		"select": {"id,full_name,email,is_reporter,phone,whatsapp_alerts,whatsapp_opted_out_at"},
 		"id":     {"eq." + id},
 	})
 	if err == nil && strings.TrimSpace(string(body)) != "[]" {
-		// Heal a profile that was created with the uid as its name or no email.
+		// Heal a profile that was created with the uid as its name or no email,
+		// and keep reporter contact/WhatsApp settings in sync with the user row.
 		var rows []struct {
-			FullName   *string `json:"full_name"`
-			Email      *string `json:"email"`
-			IsReporter *bool   `json:"is_reporter"`
+			FullName           *string `json:"full_name"`
+			Email              *string `json:"email"`
+			IsReporter         *bool   `json:"is_reporter"`
+			Phone              *string `json:"phone"`
+			WhatsAppAlerts     *bool   `json:"whatsapp_alerts"`
+			WhatsAppOptedOutAt *string `json:"whatsapp_opted_out_at"`
 		}
 		if json.Unmarshal(body, &rows) == nil && len(rows) == 1 {
 			patch := map[string]any{}
@@ -347,8 +394,29 @@ func (s *server) ensureReporterRow(ctx context.Context, id, email, role string) 
 			if (rows[0].Email == nil || *rows[0].Email == "") && email != "" {
 				patch["email"] = email
 			}
-			if activeReporter && (rows[0].IsReporter == nil || !*rows[0].IsReporter) {
-				patch["is_reporter"] = true
+			if rows[0].IsReporter == nil || *rows[0].IsReporter != activeReporter {
+				patch["is_reporter"] = activeReporter
+			}
+			if hasUser {
+				currentPhone := ""
+				if rows[0].Phone != nil {
+					currentPhone = strings.TrimSpace(*rows[0].Phone)
+				}
+				if userPhone != "" && currentPhone != userPhone {
+					patch["phone"] = userPhone
+				}
+				if userAlerts != nil && (rows[0].WhatsAppAlerts == nil || *rows[0].WhatsAppAlerts != *userAlerts) {
+					patch["whatsapp_alerts"] = *userAlerts
+				}
+				currentOptedOut := ""
+				if rows[0].WhatsAppOptedOutAt != nil {
+					currentOptedOut = strings.TrimSpace(*rows[0].WhatsAppOptedOutAt)
+				}
+				if userOptedOut != "" && currentOptedOut != userOptedOut {
+					patch["whatsapp_opted_out_at"] = userOptedOut
+				} else if userAlerts != nil && *userAlerts && currentOptedOut != "" {
+					patch["whatsapp_opted_out_at"] = nil
+				}
 			}
 			if len(patch) > 0 {
 				_ = s.restPatch(ctx, "reporters", "id=eq."+url.QueryEscape(id), patch)
@@ -369,6 +437,15 @@ func (s *server) ensureReporterRow(ctx context.Context, id, email, role string) 
 		"active":                    true,
 		"is_reporter":               activeReporter,
 	}
+	if userPhone != "" {
+		row["phone"] = userPhone
+	}
+	if userAlerts != nil {
+		row["whatsapp_alerts"] = *userAlerts
+	}
+	if userOptedOut != "" {
+		row["whatsapp_opted_out_at"] = userOptedOut
+	}
 	if pid := s.defaultPlanID(ctx); pid != "" {
 		row["plan_id"] = pid
 	}
@@ -381,7 +458,7 @@ func (s *server) ensureReporterRow(ctx context.Context, id, email, role string) 
 
 func (s *server) fetchReporter(ctx context.Context, id string) (map[string]any, error) {
 	body, _, err := s.doRest(ctx, "reporters", url.Values{
-		"select": {"*"},
+		"select": {"*,compensation_plans(name,plan_type,tv_rate,radio_rate,monthly_base_stories,base_amount,currency,quota_basis,threshold_fallback)"},
 		"id":     {"eq." + id},
 	})
 	if err != nil {
@@ -415,6 +492,7 @@ func reporterWeights(rep map[string]any) map[string]float64 {
 type storyInput struct {
 	Title          string   `json:"title"`
 	Summary        string   `json:"summary"`
+	Brief          string   `json:"brief"`
 	ScriptHTML     string   `json:"scriptHtml"`
 	WebArticleHTML string   `json:"webArticleHtml"`
 	StoryDate      string   `json:"storyDate"`
@@ -654,6 +732,7 @@ func (s *server) handleCreateStory(w http.ResponseWriter, r *http.Request) {
 		"reporter_id":      actorID,
 		"title":            in.Title,
 		"summary":          strings.TrimSpace(in.Summary),
+		"brief":            strings.TrimSpace(in.Brief),
 		"script_html":      in.ScriptHTML,
 		"web_article_html": in.WebArticleHTML,
 		"story_date":       storyDate,
@@ -751,6 +830,7 @@ func (s *server) handleUpdateStory(w http.ResponseWriter, r *http.Request) {
 	if err := s.restPatch(ctx, "stories", "id=eq."+url.QueryEscape(id), map[string]any{
 		"title":            in.Title,
 		"summary":          strings.TrimSpace(in.Summary),
+		"brief":            strings.TrimSpace(in.Brief),
 		"script_html":      in.ScriptHTML,
 		"web_article_html": in.WebArticleHTML,
 		"story_date":       storyDate,
@@ -913,7 +993,7 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	needsTV, needsSocial, needsAudio, needsScript, needsWebsiteArticle := false, false, false, false, false
+	needsTV, needsSocial, needsAudio, needsScript, needsWebsiteArticle, needsLiveProgram := false, false, false, false, false, false
 	submitPlatforms := make([]string, 0, len(target))
 	for _, f := range target {
 		p := toStr(f["platform"])
@@ -921,15 +1001,23 @@ func (s *server) handleSubmitStory(w http.ResponseWriter, r *http.Request) {
 			submitPlatforms = append(submitPlatforms, p)
 		}
 		switch p {
-		case "tv", "live_tv":
+		case "tv":
 			needsTV, needsScript = true, true
+		case "live_tv":
+			needsLiveProgram = true
 		case "social":
 			needsSocial, needsScript = true, true
-		case "radio", "live_radio":
+		case "radio":
 			needsAudio, needsScript = true, true
+		case "live_radio":
+			needsLiveProgram = true
 		case "website":
 			needsWebsiteArticle = true
 		}
+	}
+	if needsLiveProgram && strings.TrimSpace(toStr(story["program"])) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "add the Live show / Program name for Live TV or Live Radio before submitting"})
+		return
 	}
 	if needsTV && !hasVideo {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "TV requires a ready video upload"})

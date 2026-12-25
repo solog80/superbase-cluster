@@ -156,9 +156,10 @@ func (s *server) handleCreatePitch(w http.ResponseWriter, r *http.Request) {
 	status := "pending"
 	reviewedBy := ""
 	if isEditorRole(role) {
+		// Leaving the reporter picker on "Choose a reporter" assigns the pitch
+		// to the editor creating it; another editor must still approve it.
 		if reporterID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "choose a reporter for an editor assignment"})
-			return
+			reporterID = actorID
 		}
 		// An editor cannot pre-approve a pitch assigned to themselves; another
 		// editor must review it.
