@@ -37,6 +37,9 @@ func main() {
 		{name: "news-menu", path: "/api/v1/bff/news/menu"},
 		{name: "bible-chapter", path: "/api/v1/bff/bible/chapter?version=en-kjv&book=john&chapter=3"},
 		{name: "bible-compare", path: "/api/v1/bff/bible/compare?version1=lg-olcb&version2=en-kjv&book=john&chapter=3"},
+		{name: "chat", path: "/api/v1/bff/chat?roomId=salt_tv_one&limit=5"},
+		{name: "stream-tv1", path: "/api/v1/bff/streams/salt_tv_1"},
+		{name: "stream-tv2", path: "/api/v1/bff/streams/salt_tv_2"},
 	}
 
 	client := &http.Client{Timeout: 12 * time.Second}
@@ -65,7 +68,7 @@ func main() {
 		fmt.Printf("\n%d probe(s) differed.\n", failures)
 		os.Exit(1)
 	}
-	fmt.Println("\nAll Wave 1 parity probes matched.")
+	fmt.Println("\nAll Wave 1 + Wave 2 parity probes matched.")
 }
 
 func fetch(client *http.Client, target string) (int, string, []byte, error) {

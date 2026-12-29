@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"salt-bff/internal/auth"
 	"salt-bff/internal/cache"
 	"salt-bff/internal/config"
 )
@@ -25,9 +26,10 @@ const (
 
 // Server holds shared BFF dependencies and Wave 1 caches.
 type Server struct {
-	cfg    config.Config
-	http   *http.Client
-	purger *cache.Purger
+	cfg      config.Config
+	http     *http.Client
+	purger   *cache.Purger
+	firebase *auth.FirebaseVerifier
 
 	catalogCache      *cache.SingleSlot
 	epgTodayCache     *cache.SingleSlot
@@ -48,6 +50,7 @@ func NewServer(cfg config.Config, client *http.Client) *Server {
 		cfg:               cfg,
 		http:              client,
 		purger:            cache.NewPurger(client, cfg.CloudflareAPIToken, cfg.CloudflareZoneID, cfg.PublicBFFURL),
+		firebase:          auth.NewFirebaseVerifier(cfg.FirebaseProjectID, cfg.FirebaseWebAPIKey, client),
 		catalogCache:      cache.NewSingleSlot(catalogTTL),
 		epgTodayCache:     cache.NewSingleSlot(epgTTL),
 		epgFullCache:      cache.NewSingleSlot(epgTTL),
@@ -90,7 +93,29 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/bff/bible/chapter", s.handleBibleChapter)
 	mux.HandleFunc("GET /api/v1/bff/bible/compare", s.handleBibleCompare)
 
-	return s.withLogging(s.withCacheControl(mux))
+	// Wave 2: Chat (strictly uncached) & generic Redis proxy
+	mux.HandleFunc("GET /api/v1/bff/chat", s.handleChat)
+	mux.HandleFunc("GET /api/v1/bff/redis/{command}/{key}", s.handleRedisProxy)
+	mux.HandleFunc("POST /api/v1/bff/redis/set/{key}", s.handleRedisSet)
+
+	// Wave 2: Keyless payment bridge -> Go mesh (salt-gofn)
+	mux.HandleFunc("POST /api/v1/bff/payments/yo/initiate", s.proxyPayment("initiateYoDeposit"))
+	mux.HandleFunc("POST /api/v1/bff/payments/yo/status", s.proxyPayment("checkYoTransactionStatus"))
+	mux.HandleFunc("POST /api/v1/bff/payments/yo/kyc", s.proxyPayment("getMsisdnKycInfo"))
+	mux.HandleFunc("POST /api/v1/bff/payments/momo/initiate", s.proxyPayment("initiateMomoPayment"))
+	mux.HandleFunc("POST /api/v1/bff/payments/momo/status", s.proxyPayment("checkMomoPaymentStatus"))
+
+	// Wave 2: Media, WHEP streaming proxy, return-feed status, SFX signing, Bunny
+	mux.HandleFunc("POST /api/v1/bff/sfx/sign", s.handleSFXSign)
+	mux.HandleFunc("GET /api/v1/bff/streams/{streamId}", s.handleStreams)
+	mux.HandleFunc("GET /api/v1/bff/bunny/collections", s.handleBunnyCollections)
+	mux.HandleFunc("GET /api/v1/bff/return-feed/status", s.handleReturnFeedStatus)
+	for _, method := range []string{"OPTIONS", "GET", "POST", "PATCH", "DELETE"} {
+		mux.HandleFunc(method+" /api/v1/bff/whep/{path...}", s.handleWhep)
+	}
+
+	hmacMW := auth.InternalHandshakeMiddleware(s.cfg.InternalHMACSecret)
+	return s.withLogging(hmacMW(s.withCacheControl(mux)))
 }
 
 // WarmCaches kicks off non-blocking startup revalidations for catalog and EPG.
