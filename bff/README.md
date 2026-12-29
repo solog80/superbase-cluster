@@ -7,13 +7,14 @@ with **zero Flutter app changes**.
 See [../docs/GO_BFF_MIGRATION_PLAN.md](../docs/GO_BFF_MIGRATION_PLAN.md) for the full
 migration architecture and rollout phases.
 
-## Status (Wave 1 + Wave 2 Complete)
+## Status (All 3 Waves — 100% Route Parity Complete)
 
-Implemented:
+Implemented (zero external dependencies, 100% Go 1.25 stdlib):
 - Core runtime: `config` (full env parity with `saltmedia-bff.env`), pooled `httpclient`,
   pre-encoded + pre-gzipped `atomic.Pointer` SWR cache + stdlib `singleflight`, bounded TTL
   cache, Cloudflare purge client, `Cache-Control` middleware, local RS256 Firebase JWT
-  verifier (`internal/auth`), and HMAC handshake middleware.
+  verifier + custom-token minter (`internal/auth`), HMAC handshake middleware, session
+  store (`internal/sessions`), and Asterisk AMI client + persistent event watcher (`internal/ami`).
 - `internal/epg`: 1:1 port of `epg_occurrence.dart` + `epg_window_filter.dart` with all
   unit test vectors from `epg_window_filter_test.dart`.
 - **Wave 1 routes:** `/healthz`, `/ondemand/catalog`, `/ondemand/purge-cache*`,
@@ -21,12 +22,12 @@ Implemented:
   `/bible/{chapter,compare}`, `/redis/get/events:active` (SWR RAM + CF cacheable).
 - **Wave 2 routes:** `/chat` (strictly uncached), `/payments/yo/{initiate,status,kyc}`,
   `/payments/momo/{initiate,status}`, streaming `/whep/{path...}` reverse proxy,
-  `/return-feed/status` (local Firebase JWT verified), `/sfx/sign`, `/streams/{streamId}`,
-  `/bunny/collections`, generic `/redis/{command}/{key}`, and `/redis/set/{key}` (purges `events:active`).
+  `/return-feed/status`, `/sfx/sign`, `/streams/{streamId}`, `/bunny/collections`,
+  generic `/redis/{command}/{key}`, and `/redis/set/{key}` (purges `events:active`).
+- **Wave 3 routes:** `/auth/device/{start,poll,approve}`, `/tv-login`, `/tv`,
+  `/auth/otp/{request,verify}`, `/broadcast/{config,status}` (with admin lock enforcement),
+  and `/radio/{participants,presenters,mute,comrex}` (with single-writer AMI watcher sync).
 - `tools/parity-diff`: shadow comparison tool to diff Dart BFF (`:8080`) vs Go `salt-bff` (`:8089`).
-
-Next wave (see migration plan):
-- **Wave 3:** `/auth/device/*`, `/tv`, `/tv-login`, `/auth/otp/*`, `/broadcast/*`, `/radio/*` (AMI + `RADIO_REALTIME_SYNC`).
 
 ## Local Development
 

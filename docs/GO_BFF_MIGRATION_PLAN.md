@@ -1,6 +1,6 @@
 # SaltMedia Go BFF (`salt-bff`) Migration Plan
 
-**Status:** Planned (Dart BFF stopgap already live via commit `686e7ab`)
+**Status:** Implemented & verified locally (Waves 1–3 complete, 24/24 `-race` tests pass, 13/13 live shadow parity probes pass against QNAP Dart BFF; ready for Envoy cutover)
 **Scope:** Replace the Dart BFF container (`packages/saltmedia_bff` / `ghcr.io/solog80/saltmedia-bff`) with a dedicated, stdlib-first **Go BFF (`salt-bff`)** across `us1`, `eu1`, and `ug` with **zero Flutter app changes** and **zero downtime**.
 
 ---

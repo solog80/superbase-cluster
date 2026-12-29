@@ -8,9 +8,11 @@ import (
 	"sync"
 	"time"
 
+	"salt-bff/internal/ami"
 	"salt-bff/internal/auth"
 	"salt-bff/internal/cache"
 	"salt-bff/internal/config"
+	"salt-bff/internal/sessions"
 )
 
 const (
@@ -31,6 +33,14 @@ type Server struct {
 	purger   *cache.Purger
 	firebase *auth.FirebaseVerifier
 
+	tvAuth      *sessions.TVAuth
+	emailOTP    *sessions.EmailOTP
+	tvLoginHTML string
+	amiClient   *ami.Client
+
+	radioSyncMu        sync.Mutex
+	lastRadioStateJSON string
+
 	catalogCache      *cache.SingleSlot
 	epgTodayCache     *cache.SingleSlot
 	epgFullCache      *cache.SingleSlot
@@ -46,11 +56,36 @@ type Server struct {
 
 // NewServer constructs a configured BFF HTTP server with Wave 1 handlers.
 func NewServer(cfg config.Config, client *http.Client) *Server {
+	sa, err := auth.ParseServiceAccount(
+		cfg.FirebaseProjectID,
+		cfg.FirebaseServiceAccountJSON,
+		cfg.FirebaseServiceAccountEmail,
+		cfg.FirebaseServiceAccountKey,
+	)
+	if err != nil {
+		log.Printf("[BFF Auth] service account parse warning: %v", err)
+	}
+
+	sessionStore := sessions.NewStore(client, cfg.UpstashRedisURL, cfg.UpstashRedisToken)
+	relayKey := cfg.EmailRelayKey
+	if relayKey == "" {
+		relayKey = cfg.MeshServiceKey
+	}
+
 	return &Server{
-		cfg:               cfg,
-		http:              client,
-		purger:            cache.NewPurger(client, cfg.CloudflareAPIToken, cfg.CloudflareZoneID, cfg.PublicBFFURL),
-		firebase:          auth.NewFirebaseVerifier(cfg.FirebaseProjectID, cfg.FirebaseWebAPIKey, client),
+		cfg:         cfg,
+		http:        client,
+		purger:      cache.NewPurger(client, cfg.CloudflareAPIToken, cfg.CloudflareZoneID, cfg.PublicBFFURL),
+		firebase:    auth.NewFirebaseVerifier(cfg.FirebaseProjectID, cfg.FirebaseWebAPIKey, client),
+		tvAuth:      sessions.NewTVAuth(sessionStore, sa, cfg.PublicBFFURL),
+		emailOTP:    sessions.NewEmailOTP(sessionStore, sa, client, cfg.GoAPIURL, relayKey),
+		tvLoginHTML: sessions.BuildTVLoginHTML(cfg.FirebaseWebAPIKey, cfg.FirebaseProjectID, cfg.FirebaseAuthDomain, cfg.FirebaseWebAppID),
+		amiClient: ami.NewClient(ami.Config{
+			Host:     cfg.AsteriskAMIHost,
+			Port:     cfg.AsteriskAMIPort,
+			Username: cfg.AsteriskAMIUser,
+			Secret:   cfg.AsteriskAMISecret,
+		}),
 		catalogCache:      cache.NewSingleSlot(catalogTTL),
 		epgTodayCache:     cache.NewSingleSlot(epgTTL),
 		epgFullCache:      cache.NewSingleSlot(epgTTL),
@@ -114,8 +149,38 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(method+" /api/v1/bff/whep/{path...}", s.handleWhep)
 	}
 
+	// Wave 3: TV Device Login, Email OTP, and TV login page
+	mux.HandleFunc("POST /api/v1/bff/auth/device/start", s.handleDeviceStart)
+	mux.HandleFunc("POST /api/v1/bff/auth/device/poll", s.handleDevicePoll)
+	mux.HandleFunc("POST /api/v1/bff/auth/device/approve", s.handleDeviceApprove)
+	mux.HandleFunc("POST /api/v1/bff/auth/otp/request", s.handleOTPRequest)
+	mux.HandleFunc("POST /api/v1/bff/auth/otp/verify", s.handleOTPVerify)
+	mux.HandleFunc("GET /tv-login", s.handleTVLoginPage)
+	mux.HandleFunc("GET /tv", s.handleTVRedirect)
+
+	// Wave 3: Broadcast config (with admin lock enforcement) & status
+	mux.HandleFunc("GET /api/v1/bff/broadcast/config", s.handleBroadcastConfigGet)
+	mux.HandleFunc("POST /api/v1/bff/broadcast/config", s.handleBroadcastConfigPost)
+	mux.HandleFunc("POST /api/v1/bff/broadcast/status", s.handleBroadcastStatusPost)
+
+	// Wave 3: Radio presenter conference (Asterisk AMI + replicated state)
+	mux.HandleFunc("GET /api/v1/bff/radio/participants", s.handleRadioParticipants)
+	mux.HandleFunc("GET /api/v1/bff/radio/presenters", s.handleRadioPresenters)
+	mux.HandleFunc("POST /api/v1/bff/radio/mute", s.handleRadioMute)
+	mux.HandleFunc("POST /api/v1/bff/radio/comrex", s.handleRadioComrex)
+
 	hmacMW := auth.InternalHandshakeMiddleware(s.cfg.InternalHMACSecret)
 	return s.withLogging(hmacMW(s.withCacheControl(mux)))
+}
+
+// StartBackgroundWorkers launches the persistent AMI ConfBridge watcher on the
+// primary writer node (us1) until ctx is canceled.
+func (s *Server) StartBackgroundWorkers(ctx context.Context) {
+	if s.shouldRunRadioRealtimeSync() {
+		watcher := ami.NewEventWatcher(s.amiClient.Config, s.cfg.AsteriskConference, s.syncRadioConferenceState)
+		go watcher.Run(ctx)
+		log.Printf("[Radio Realtime] AMI event watcher active for %q", s.cfg.AsteriskConference)
+	}
 }
 
 // WarmCaches kicks off non-blocking startup revalidations for catalog and EPG.

@@ -28,8 +28,12 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	warmCtx, cancelWarm := context.WithTimeout(context.Background(), 15*time.Second)
+	bgCtx, cancelBG := context.WithCancel(context.Background())
+	defer cancelBG()
+
+	warmCtx, cancelWarm := context.WithTimeout(bgCtx, 15*time.Second)
 	bff.WarmCaches(warmCtx)
+	bff.StartBackgroundWorkers(bgCtx)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -45,10 +49,12 @@ func main() {
 	select {
 	case err := <-errCh:
 		cancelWarm()
+		cancelBG()
 		log.Fatalf("server failed: %v", err)
 	case sig := <-sigCh:
 		log.Printf("received %s, shutting down gracefully...", sig)
 		cancelWarm()
+		cancelBG()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
