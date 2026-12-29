@@ -1396,3 +1396,19 @@ MTN’s Validate Account Holder permission is still denied, and Yo’s
 `acverifyaccountvalidity` is unsupported for these providers. KYC therefore
 verifies identity/blacklist, not mobile-money enablement; a registered
 non-MoMo number passes KYC and fails at RequestToPay.
+
+---
+
+## 26. Go BFF (`salt-bff`) Migration Plan (Dec 2026) ⏳
+
+Full specification: [`docs/GO_BFF_MIGRATION_PLAN.md`](GO_BFF_MIGRATION_PLAN.md).
+
+### Summary
+- **Goal:** Replace the Dart BFF container (`packages/saltmedia_bff`, 3,750 lines) with a dedicated Go `salt-bff` container on `us1`, `eu1`, and `ug` with **zero Flutter app changes**, **zero downtime**, and **unchanged zero-secret isolation**.
+- **Why keep `salt-bff` separate from `salt-gofn`:** Preserves strict privilege separation—public keyless/Firebase routes stay isolated from privileged service-role admin, TimescaleDB, and Yo!/MTN handlers in `supabase-api`.
+- **Current state (Dec 2026):**
+  - Dart BFF baseline on QNAP (`ug`): **86.55 MiB RAM / 0.07% CPU** after 7 days uptime.
+  - Dart stopgap shipped (`saltmedia` commit `686e7ab`): shared `http.Client`, pre-encoded RAM byte caches (catalog/EPG/news/events), bounded maps, `GO_API_URL` routing fix for news/Bible, 5-min Firebase token cache, and `events:active` edge+RAM caching (`chat` remains strictly uncached).
+  - Cloudflare `cf-cache-status: HIT` verified live on `/catalog`, `/epg`, `/ads`, `/news/articles`, and `/redis/get/events:active` (combined into the EPG Cache Rule).
+- **What the Go port adds:** Multi-core goroutines, `singleflight` stampede protection, pre-gzipped `[]byte` SWR caches, local Firebase JWKS RSA verification (<0.1 ms), streaming WHEP proxy, and a single backend language (Go) across the entire cluster.
+- **Cutover path:** Shadow parity diff (`:8089` vs `:8080`) → Envoy Strangler Fig waves (live 2s LDS reload) → Watchtower rollout across `us1`/`eu1`/`ug` using existing `saltmedia-bff.env` files verbatim.
